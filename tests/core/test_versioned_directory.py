@@ -11,7 +11,7 @@ import pytest
 
 from core.exceptions import (
     GitTimeoutError,
-    GitUnavailableError,
+    RepositoryExistsError,
     UncommittedChangesError,
     VersionedDirectoryError,
 )
@@ -40,7 +40,7 @@ def repo(tmp_path):
 
 
 def test_init_makes_a_repository_only_once(tmp_path):
-    """init: 目录变成仓库,.gitignore 写进去;已经是仓库就报 FileExistsError,目录不存在报 FileNotFoundError"""
+    """init: 目录变成仓库,.gitignore 写进去;已经是仓库报 RepositoryExistsError,目录不存在报 FileNotFoundError,路径不是目录报 NotADirectoryError"""
     d = tmp_path / "ioc-a"
     d.mkdir()
     r = VersionedDirectory(d)
@@ -49,10 +49,15 @@ def test_init_makes_a_repository_only_once(tmp_path):
     check("init 后", r.is_initialized(), True)
     check(".gitignore", (d / ".gitignore").read_text(), "build/\n*.log\n")
     check("还没有提交", r.head(), None)
-    with expect_error(FileExistsError, "再 init 一次"):
+    with expect_error(RepositoryExistsError, "再 init 一次", match="already") as info:
         r.init()
-    with expect_error(FileNotFoundError, "目录不存在"):
+    check_true("也是 VersionedDirectoryError", isinstance(info.value, VersionedDirectoryError))
+    with expect_error(FileNotFoundError, "目录不存在", match="no such directory"):
         VersionedDirectory(tmp_path / "nope").init()
+    (tmp_path / "afile").write_text("x\n")
+    with expect_error(NotADirectoryError, "路径是个文件", match="not a directory"):
+        VersionedDirectory(tmp_path / "afile").init()
+    check_true("没有在文件旁边建出东西", not (tmp_path / "afile.git").exists() and not (tmp_path / ".git").exists())
 
 
 def test_commit_returns_the_commit_id_and_makes_none_when_nothing_changed(repo):
@@ -212,17 +217,34 @@ def test_check_says_there_is_no_repository(tmp_path):
 
 
 def test_check_says_a_repository_git_cannot_read_is_unreadable(tmp_path, monkeypatch):
-    """check: .git 在但 git 读不了、或者 git 没装,是 UNREADABLE 并带着原因,不抛错"""
+    """check: .git 在但 git 读不了是 UNREADABLE,带着原因,不抛错"""
     (tmp_path / ".git").mkdir()
     report = VersionedDirectory(tmp_path).check()
     check("state", report["state"], DirectoryState.UNREADABLE)
     check_true("有原因", "not a git repository" in report["error"], report["error"])
     check("没有 head 和改动", (report["head"], report["changes"]), (None, NOTHING))
-    step("git 没装")
-    monkeypatch.setenv("PATH", "/nonexistent")
-    report = VersionedDirectory(tmp_path).check()
-    check("state", report["state"], DirectoryState.UNREADABLE)
+
+
+def test_check_asks_whether_the_directory_is_there_and_git_can_be_run_and_answers_in_time(tmp_path, repo, monkeypatch):
+    """check: 目录不存在或不是目录是 NO_DIRECTORY;git 没装是 NO_GIT;git 没来得及回答是 TIMEOUT;都带着原因,不抛错"""
+    report = VersionedDirectory(tmp_path / "nope").check()
+    check("目录不存在", (report["state"], report["head"], report["changes"]), (DirectoryState.NO_DIRECTORY, None, NOTHING))
+    check_true("说没有这个目录", "no such directory" in report["error"], report["error"])
+    (tmp_path / "afile").write_text("x\n")
+    report = VersionedDirectory(tmp_path / "afile").check()
+    check("路径是文件", report["state"], DirectoryState.NO_DIRECTORY)
+    check_true("说不是目录", "not a directory" in report["error"], report["error"])
+    with monkeypatch.context() as m:
+        m.setenv("PATH", "/nonexistent")
+        report = repo.check()
+    check("git 没装", report["state"], DirectoryState.NO_GIT)
     check_true("说没装", "not installed" in report["error"], report["error"])
+    repo.timeout = 0.0001
+    report = repo.check()
+    check("git 太慢", report["state"], DirectoryState.TIMEOUT)
+    check_true("说超时", "took longer" in report["error"], report["error"])
+    repo.timeout = 10
+    check("恢复之后", repo.check()["state"], DirectoryState.OK)
 
 
 def test_check_says_a_repository_without_a_commit_has_no_commit_but_lists_the_files(tmp_path):
@@ -988,10 +1010,10 @@ def test_repair_says_so_when_it_cannot_move_the_old_directory_and_changes_nothin
 
 
 def test_a_missing_directory_is_reported_as_such_not_as_a_missing_git(tmp_path):
-    """_git: 要在里面跑 git 的目录不存在时说目录不存在,不说 git 没装"""
+    """_git: 要在里面跑 git 的目录不存在时报 FileNotFoundError(no such directory),不说 git 没装"""
     r = VersionedDirectory(tmp_path / "nope")
     for name, call in [("head", r.head), ("status", r.status), ("history", r.history), ("commit", lambda: r.commit("x"))]:
-        with expect_error(VersionedDirectoryError, f"{name} 在不存在的目录里", match="no such directory") as info:
+        with expect_error(FileNotFoundError, f"{name} 在不存在的目录里", match="no such directory") as info:
             call()
         check_true("没说 git 没装", "not installed" not in str(info.value), str(info.value))
 
@@ -1080,32 +1102,34 @@ def test_a_repository_made_again_by_hand_does_not_record_the_old_git_directory(t
 # ---- what is told apart: git cannot tell / git says broken; repair mends or restarts -----
 
 
-def test_errors_that_say_git_could_not_tell_have_a_class_of_their_own(tmp_path, repo, monkeypatch):
-    """_git: git 找不到、目录不存在是 GitUnavailableError,超时是 GitTimeoutError,都还是 VersionedDirectoryError"""
-    with expect_error(GitUnavailableError, "目录不存在", match="no such directory") as info:
+def test_git_that_cannot_be_run_or_is_too_slow_is_reported_with_what_it_is(tmp_path, repo, monkeypatch):
+    """_git: 目录不存在是 FileNotFoundError;git 没装是 VersionedDirectoryError,消息说清楚;超时是它的子类 GitTimeoutError"""
+    with expect_error(FileNotFoundError, "目录不存在", match="no such directory"):
         VersionedDirectory(tmp_path / "nope").head()
-    check_true("是 VersionedDirectoryError", isinstance(info.value, VersionedDirectoryError))
     repo.timeout = 0.0001
     with expect_error(GitTimeoutError, "超时", match="took longer") as info:
         repo.status()
     check_true("是 VersionedDirectoryError", isinstance(info.value, VersionedDirectoryError))
     repo.timeout = 10
     monkeypatch.setenv("PATH", "/nonexistent")
-    with expect_error(GitUnavailableError, "git 没装", match="not installed"):
+    with expect_error(VersionedDirectoryError, "git 没装", match="not installed") as info:
         repo.status()
+    check_true("不是 GitTimeoutError", not isinstance(info.value, GitTimeoutError))
 
 
-def test_repair_leaves_a_repository_alone_when_git_could_not_tell_whether_it_is_broken(repo, monkeypatch):
-    """repair: git 找不到或者超时,说明什么都不知道,不能当成仓库坏了:原样抛出,什么都不改"""
+def test_repair_leaves_a_repository_alone_when_git_could_not_tell_whether_it_is_broken(repo, tmp_path, monkeypatch):
+    """repair: 目录不存在、git 没装、git 超时都是 git 没法回答,不能当成仓库坏了:报 VersionedDirectoryError,什么都不改"""
     head = repo.head()
     with monkeypatch.context() as m:
         m.setenv("PATH", "/nonexistent")
-        with expect_error(GitUnavailableError, "git 找不到"):
+        with expect_error(VersionedDirectoryError, "git 没装", match="could not tell"):
             repo.repair()
     repo.timeout = 0.0001
-    with expect_error(GitTimeoutError, "git 超时"):
+    with expect_error(VersionedDirectoryError, "git 超时", match="could not tell"):
         repo.repair()
     repo.timeout = 10
+    with expect_error(VersionedDirectoryError, "目录不存在", match="could not tell"):
+        VersionedDirectory(tmp_path / "nope").repair()
     check("仓库没被动", (repo.check()["state"], repo.head()), (DirectoryState.OK, head))
     check("没有改名的目录", glob.glob(f"{repo.path}/.git.broken-*"), [])
 
@@ -1192,3 +1216,14 @@ def test_repair_undoes_what_it_did_when_making_the_new_repository_fails(repo, mo
     check("还是没有改名的目录", glob.glob(f"{repo.path}/.git.broken-*"), [])
     step("之后还能正常修")
     check("重新开始", repo.repair()["restarted"], True)
+
+
+def test_a_path_that_is_a_file_is_reported_as_not_a_directory(tmp_path):
+    """_git: 路径是个文件时,各方法都报 NotADirectoryError(not a directory),消息说清楚,也不说 git 没装"""
+    (tmp_path / "afile").write_text("x\n")
+    r = VersionedDirectory(tmp_path / "afile")
+    for name, call in [("head", r.head), ("status", r.status), ("history", r.history), ("commit", lambda: r.commit("x"))]:
+        with expect_error(NotADirectoryError, f"{name} 在文件上", match="not a directory") as info:
+            call()
+        check_true("没说 git 没装", "not installed" not in str(info.value), str(info.value))
+    check("check 说目录有问题", r.check()["state"], DirectoryState.NO_DIRECTORY)

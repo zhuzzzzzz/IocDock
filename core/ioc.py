@@ -284,7 +284,12 @@ class IOC:
                     time=get_now_str(),
                 )
             ]
-        if state is DirectoryState.UNREADABLE:
+        if state in (
+            DirectoryState.UNREADABLE,
+            DirectoryState.TIMEOUT,
+            DirectoryState.NO_GIT,
+            DirectoryState.NO_DIRECTORY,
+        ):
             return [
                 IssueEntry(
                     source=IssueSource.CHECK,

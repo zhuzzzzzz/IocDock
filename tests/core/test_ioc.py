@@ -769,6 +769,24 @@ def test_refresh_survives_a_git_that_fails_and_says_so(ioc, monkeypatch):
     check("src_files 照常更新", ioc.state_data.src_files.db_files, ["a.db"])
 
 
+def test_refresh_says_why_git_could_not_be_asked(ioc, monkeypatch):
+    """refresh: git 没装、git 太慢,都记成 REPO_UNREADABLE 的 ERROR 并说原因,refresh 不抛错;git 好了之后这个问题就没了"""
+    with monkeypatch.context() as m:
+        m.setenv("PATH", "/nonexistent")
+        ioc.refresh()
+    gone = [i for i in ioc.state_data.issues if i.code == IssueCode.REPO_UNREADABLE]
+    check("git 没装:一条 ERROR", [i.level for i in gone], [IssueLevel.ERROR])
+    check_true("说没装", "not installed" in gone[0].message, gone[0].message)
+    ioc.repository.timeout = 0.0001
+    ioc.refresh()
+    slow = [i for i in ioc.state_data.issues if i.code == IssueCode.REPO_UNREADABLE]
+    check("git 太慢:一条 ERROR", [i.level for i in slow], [IssueLevel.ERROR])
+    check_true("说超时", "took longer" in slow[0].message, slow[0].message)
+    ioc.repository.timeout = 10
+    ioc.refresh()
+    check("好了之后没有这个问题", [i for i in ioc.state_data.issues if i.code == IssueCode.REPO_UNREADABLE], [])
+
+
 def test_refresh_reports_a_branch_that_was_lost_instead_of_a_new_repository(fresh):
     """refresh: 提交过之后分支文件丢了,不能当成"还没有提交",要报 REPO_UNREADABLE 并说明能找回哪个提交;repair 之后恢复"""
     ioc = IOC.create("ioca")

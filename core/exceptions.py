@@ -10,9 +10,8 @@ class VersionedDirectoryError(Exception):
     pass
 
 
-class GitUnavailableError(VersionedDirectoryError):
-    """git could not be run: it is not installed, or the directory to run it in is not
-    there. Nothing is known about the repository then, and it is not known to be broken."""
+class RepositoryExistsError(VersionedDirectoryError):
+    """There is a repository in the directory already, and one was to be made."""
 
 
 class GitTimeoutError(VersionedDirectoryError):
