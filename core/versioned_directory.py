@@ -33,20 +33,21 @@ class DirectoryState(StrEnum):
     OK = "ok"  # it has a latest commit, and what differs from it is known
 
 
-# A commit id as callers write it: 4 to 64 lowercase hex digits, a shortened or a
-# full id. Nothing else is handed to git as a commit: no branch name, option or range.
-_COMMIT_ID = re.compile(r"[0-9a-f]{4,64}")
-
-# the git commands that take the lock on the index (.git/index.lock)
-_INDEX_WRITERS = ("add", "commit", "checkout", "read-tree")
-
 # the states of check() in which git could not tell whether the repository is sound:
 # nothing is known about it, and it is not known to be broken
-_COULD_NOT_TELL = (
+_UNKNOWN_STATES = (
     DirectoryState.NO_DIRECTORY,
     DirectoryState.NO_GIT,
     DirectoryState.TIMEOUT,
 )
+
+
+# A commit id as callers write it: 4 to 64 lowercase hex digits, a shortened or a
+# full id. Nothing else is handed to git as a commit: no branch name, option or range.
+_COMMIT_ID_PATTERN = re.compile(r"[0-9a-f]{4,64}")
+
+# the git commands that take the lock on the index (.git/index.lock)
+_INDEX_WRITERS = ("add", "commit", "checkout", "read-tree")
 
 
 class VersionedDirectory:
@@ -59,7 +60,9 @@ class VersionedDirectory:
         git is run on exactly this directory, and never looks for a repository
         above it. The user's own git configuration is not read (a global hook,
         signing, line-ending or ignore setting changes nothing here), and neither
-        are the GIT_* variables of the process.
+        are the GIT_* variables of the process. The hooks of the repository, and
+        programs set in its own config, are not run. A name given to git is the
+        name of a file, never a pattern.
 
     Errors:
         A failing git command raises VersionedDirectoryError with what git
@@ -136,6 +139,10 @@ class VersionedDirectory:
         Returns a dict:
             state    a DirectoryState
             head     the id of the latest commit, None when there is none
+            branch   the branch HEAD is on: "main" as this class makes it, "(detached)"
+                     when HEAD points to a commit directly. None when git could not be
+                     asked, or there is no repository. It is only told, not judged: a
+                     branch other than main changes no state
             changes  what status() says; empty when git could not be asked
             error    what went wrong when git could not be asked or cannot read the
                      repository, "" otherwise
@@ -148,9 +155,8 @@ class VersionedDirectory:
         With no commit yet (NO_COMMIT), `changes` lists every file as added. What to
         make of that is for the caller to say.
 
-        A commit may be made between reading the latest commit and reading the
-        changes. So both are read again, up to three times, until the latest commit is
-        the same before and after: they then describe the same commit."""
+        The latest commit and the changes come from one git command, so they are about
+        the same commit, even when another process makes a commit meanwhile."""
         try:
             self._check_directory()
         except OSError as e:
@@ -162,26 +168,32 @@ class VersionedDirectory:
         if not self.is_initialized():
             return self._report(DirectoryState.NO_REPOSITORY)
         try:
-            head, changes = self._read_state()
+            head, branch, changes = self._read_state()
         except GitTimeoutError as e:
             return self._report(DirectoryState.TIMEOUT, error=str(e))
         except VersionedDirectoryError as e:
             return self._report(DirectoryState.UNREADABLE, error=str(e))
         state = DirectoryState.OK if head is not None else DirectoryState.NO_COMMIT
-        return self._report(state, head=head, changes=changes)
+        return self._report(state, head=head, branch=branch, changes=changes)
 
     @staticmethod
-    def _report(state, head=None, changes=None, error=""):
+    def _report(state, head=None, branch=None, changes=None, error=""):
         """Build the dict that check() returns."""
         if changes is None:
             changes = {"modified": [], "added": [], "deleted": []}
-        return {"state": state, "head": head, "changes": changes, "error": error}
+        return {
+            "state": state,
+            "head": head,
+            "branch": branch,
+            "changes": changes,
+            "error": error,
+        }
 
     def _read_state(self):
         """Read the latest commit and what differs from it, for check().
 
-        Returns (head, changes), read again, up to three times, until the latest commit
-        is the same before and after.
+        Returns (head, branch, changes), all from one git command, so that they are
+        about the same commit. See _get_status_with_head().
 
         Raises:
             VersionedDirectoryError  git cannot read the repository. Also when it knows
@@ -191,22 +203,18 @@ class VersionedDirectory:
                                      repository would be wrong.
             GitTimeoutError          git did not answer in time. That says nothing about
                                      damage."""
-        for _ in range(3):
-            head = self.head()
-            changes = self.status()
-            if self.head() == head:
-                break
+        head, branch, changes = self._get_status_with_head()
         if head is None:
-            remembered = self._last_logged_commit()
+            remembered = self._get_last_logged_commit()
             if remembered is not None:
                 raise VersionedDirectoryError(
                     f"{self.path}: main points to no commit, but the log of HEAD remembers "
                     f"commits (the newest that is still there: {remembered[:8]}): "
                     "repair() points main there again"
                 )
-        return head, changes
+        return head, branch, changes
 
-    def _last_logged_commit(self):
+    def _get_last_logged_commit(self):
         """Find the newest commit that the log of HEAD names and that is still there.
 
         Returns its id, or None when there is none. A repository that never had a
@@ -218,7 +226,7 @@ class VersionedDirectory:
             return None
         for line in reversed([line for line in lines if line.strip()][-50:]):
             fields = line.split(" ", 2)  # <old id> <new id> <who and when>	<what>
-            if len(fields) < 2 or not _COMMIT_ID.fullmatch(fields[1]):
+            if len(fields) < 2 or not _COMMIT_ID_PATTERN.fullmatch(fields[1]):
                 continue
             if (
                 self._git(
@@ -246,27 +254,96 @@ class VersionedDirectory:
     def status(self):
         """List what differs from the latest commit.
 
-        Returns {"modified": [...], "added": [...], "deleted": [...]}: paths relative
-        to the directory, each list sorted.
+        Returns a dict that always has these three keys, each a list of paths:
+            modified  files that are in the latest commit, and differ now (content
+                      or permissions)
+            added     files that are not in the latest commit: new files, also those
+                      git does not know yet
+            deleted   files that are in the latest commit, and are gone now
+        A path is relative to the directory and written with "/". Each list is sorted,
+        and empty when there is nothing to put in it. For example:
+            {"modified": ["ioc-config.yaml"], "added": ["src/new.db"], "deleted": []}
+        Only the names of files are listed, not what changed inside them (diff() tells
+        that), and never directories.
 
-        A new file is added. A rename shows up as a delete and an add. With no commit
-        yet every file is added. Files matched by .gitignore are not looked at. A name
-        that is not valid UTF-8 comes back as os.listdir() gives it (see _git())."""
+        Which file goes where:
+            - A file that was changed and then changed back is not listed. What was
+              staged by hand makes no difference: the latest commit and the directory
+              are what is compared. So a file staged as new and then deleted is not
+              listed, and one taken out of the index but still in the directory is
+              modified, not both deleted and added.
+            - A rename shows up as a delete of the old name and an add of the new one.
+            - With no commit yet, every file is added.
+            - Files matched by .gitignore are not looked at.
+            - A name that is not valid UTF-8 comes back as os.listdir() gives it (see
+              _git())."""
+        return self._get_status_with_head()[2]
+
+    def _get_status_with_head(self):
+        """Ask git for the latest commit and what differs from it, in one command.
+
+        Returns (head, branch, changes):
+            head     the id of the latest commit, None when there is none yet
+            branch   the branch HEAD is on (the name of one that has no commit yet too),
+                     "(detached)" when HEAD points to a commit directly
+            changes  {"modified": [...], "added": [...], "deleted": [...]}: each a
+                     sorted list of the paths of files, names only, not what changed
+                     in them. It is what status() returns: see there for what each
+                     list holds
+        One git command gives both, so they are about the same commit, even when
+        another process makes a commit meanwhile.
+
+        What git prints is one entry for each thing it has to say, ended by a NUL:
+            # branch.oid <id>       the latest commit, or (initial) when there is none
+            # branch.head <name>    the branch HEAD is on, or (detached)
+            ? <path>                a file git does not know yet: added
+            1 <XY> ... <path>       a file that differs. X is the state in the index
+                                    (what was staged), Y the state in the directory,
+                                    each a letter, or "." for no change. An A in XY
+                                    is added, a D deleted, any other letter modified.
+                                    AD is nothing: added to the index, then deleted
+            u ... <path>            a conflict: modified"""
         out = self._git(
-            "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
         ).stdout
+        head = None
+        branch = None
         changes = {"modified": [], "added": [], "deleted": []}
         for entry in out.split("\0"):
-            if not entry:
-                continue
-            code, path = entry[:2], entry[3:]
-            if code == "??" or "A" in code:
-                changes["added"].append(path)
-            elif "D" in code:
-                changes["deleted"].append(path)
-            else:
-                changes["modified"].append(path)
-        return {kind: sorted(paths) for kind, paths in changes.items()}
+            if entry.startswith("# branch.oid "):
+                oid = entry[len("# branch.oid ") :]
+                head = None if oid == "(initial)" else oid
+            elif entry.startswith("# branch.head "):
+                branch = entry[len("# branch.head ") :]
+            elif entry.startswith("? "):  # ? <path>: git does not know the file yet
+                changes["added"].append(entry[2:])
+            elif entry.startswith("1 "):  # 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
+                fields = entry.split(" ", 8)
+                code, path = fields[1], fields[8]
+                if code == "AD":
+                    pass  # staged as new, then deleted: not in the latest commit, nor here
+                elif "A" in code:
+                    changes["added"].append(path)
+                elif "D" in code:
+                    changes["deleted"].append(path)
+                else:
+                    changes["modified"].append(path)
+            elif entry.startswith("u "):  # unmerged: ten fields, then <path>
+                changes["modified"].append(entry.split(" ", 10)[10])
+        # taken out of the index by hand, but still in the directory: git says that it is
+        # deleted, and that a file of that name is new. It is in the latest commit and in
+        # the directory, so it is neither.
+        both = set(changes["added"]) & set(changes["deleted"])
+        if both:
+            changes["added"] = [p for p in changes["added"] if p not in both]
+            changes["deleted"] = [p for p in changes["deleted"] if p not in both]
+            changes["modified"].extend(both)
+        return head, branch, {kind: sorted(paths) for kind, paths in changes.items()}
 
     def show_status(self):
         """Print status() to the terminal, one changed file to a line.
@@ -660,7 +737,7 @@ class VersionedDirectory:
             raise VersionedDirectoryError(
                 f"there is no repository in {self.path} to repair, init() makes one"
             )
-        if state in _COULD_NOT_TELL:
+        if state in _UNKNOWN_STATES:
             raise VersionedDirectoryError(
                 f"git could not tell whether the repository in {self.path} is broken "
                 f"({state}), so nothing is changed"
@@ -722,13 +799,13 @@ class VersionedDirectory:
                 f.write(b"ref: refs/heads/main\n")
             report = self.check()
             if report["state"] is DirectoryState.UNREADABLE:
-                remembered = self._last_logged_commit()
+                remembered = self._get_last_logged_commit()
                 if remembered is not None:
                     self._git("update-ref", "refs/heads/main", remembered)
                     report = self.check()
             if report["state"] is DirectoryState.OK:
                 mended = report["head"]
-            elif report["state"] in _COULD_NOT_TELL:
+            elif report["state"] in _UNKNOWN_STATES:
                 could_not_tell = report["error"]
         except (OSError, VersionedDirectoryError) as e:
             if isinstance(e, GitTimeoutError):
@@ -766,7 +843,7 @@ class VersionedDirectory:
         Raises:
             ValueError               `commit` is not written like an id
             VersionedDirectoryError  there is no such commit"""
-        if not isinstance(commit, str) or not _COMMIT_ID.fullmatch(commit):
+        if not isinstance(commit, str) or not _COMMIT_ID_PATTERN.fullmatch(commit):
             raise ValueError(f"not a commit id: {commit!r}")
         full = self._git(
             "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}", check=False
@@ -853,7 +930,10 @@ class VersionedDirectory:
             yield
 
     def _check_directory(self):
-        """Raise FileNotFoundError or NotADirectoryError unless the directory is there."""
+        """Check that the directory is there, and is a directory.
+
+        Raises FileNotFoundError when it is not there, NotADirectoryError when the
+        path is there but is not a directory."""
         if os.path.isdir(self.path):
             return
         if os.path.lexists(self.path):
@@ -885,6 +965,9 @@ class VersionedDirectory:
             # looking (status) must not take locks nobody asked for: it runs all the
             # time, and a person's add or commit may be in the middle of its own
             "--no-optional-locks",
+            # a name handed to git is the name of a file, not a pattern: a file called
+            # x[12].db is that one file, and not also x1.db and x2.db
+            "--literal-pathspecs",
             "-c",
             "user.name=iocdock",
             "-c",
@@ -898,6 +981,13 @@ class VersionedDirectory:
             f"core.excludesFile={os.devnull}",
             "-c",
             f"core.attributesFile={os.devnull}",
+            # what the repository itself holds does not run either: a hook (.git/hooks)
+            # or a program set in its own config (core.fsmonitor) would run with the
+            # rights of this process, and a directory may have come from anywhere
+            "-c",
+            f"core.hooksPath={os.devnull}",
+            "-c",
+            "core.fsmonitor=false",
             "-c",
             f"safe.directory={self.path}",
             *args,

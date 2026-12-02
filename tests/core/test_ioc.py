@@ -759,10 +759,14 @@ def test_refresh_survives_a_git_that_fails_and_says_so(ioc, monkeypatch):
     """refresh: 读 git 失败不会让 refresh 抛错,记成一条 ERROR"""
     from core.exceptions import VersionedDirectoryError
 
-    def broken(self):
-        raise VersionedDirectoryError("git on fire")
+    real_git = VersionedDirectory._git
 
-    monkeypatch.setattr(VersionedDirectory, "status", broken)
+    def broken(self, *args, **kwargs):
+        if args and args[0] == "status":
+            raise VersionedDirectoryError("git on fire")
+        return real_git(self, *args, **kwargs)
+
+    monkeypatch.setattr(VersionedDirectory, "_git", broken)
     (Path(ioc.src_path) / "a.db").write_text("x\n")
     ioc.refresh()
     check_true("记了 ERROR", any(i.level == IssueLevel.ERROR and "git on fire" in i.message for i in ioc.state_data.issues), messages_of(ioc))

@@ -278,38 +278,54 @@ def test_check_reports_the_latest_commit_and_what_differs_from_it(repo):
     )
 
 
-def test_check_reads_again_when_a_commit_comes_between_the_two_looks(repo, monkeypatch):
-    """check: head 在看改动前后不一样(中间有人提交了)就重新看,直到一致,这样 head 和改动是同一个提交的"""
-    heads = iter(["a", "b", "b", "b"])
-    looked = []
-    real_status = repo.status
-    monkeypatch.setattr(repo, "head", lambda: next(heads))
-    monkeypatch.setattr(repo, "status", lambda: looked.append(1) or real_status())
+def test_check_asks_git_once_so_head_and_changes_are_about_the_same_commit(repo, tmp_path, monkeypatch):
+    """check: 最新提交和改动由一条 git 命令给出(不会在两次读之间被提交打乱),所以只起一个 git 进程"""
+    calls = []
+    real_run = subprocess.run
+
+    def spy(command, **kwargs):
+        calls.append(next((a for a in command if a in ("status", "rev-parse", "log", "cat-file")), "other"))
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr("core.versioned_directory.subprocess.run", spy)
+    write(repo.path + "/src/a.db", "changed\n")
     report = repo.check()
-    check("head 是后来那个", report["head"], "b")
-    check("看了两次改动", len(looked), 2)
+    check("一个 git 进程,是 status", calls, ["status"])
+    check("head 是最新提交", report["head"], repo.head())
+    check("改动是相对它的", report["changes"], {"modified": ["src/a.db"], "added": [], "deleted": []})
+    calls.clear()
+    (tmp_path / "fresh").mkdir()
+    fresh = VersionedDirectory(tmp_path / "fresh")
+    fresh.init()
+    calls.clear()
+    check("还没有提交的:也只是一个", (fresh.check()["state"], calls), (DirectoryState.NO_COMMIT, ["status"]))
 
 
-def test_check_gives_up_after_a_few_tries_when_commits_keep_coming(repo, monkeypatch):
-    """check: 一直有人提交也不会没完没了,看三次就用最后一次的"""
-    counter = iter(range(100))
-    looked = []
-    real_status = repo.status
-    monkeypatch.setattr(repo, "head", lambda: str(next(counter)))
-    monkeypatch.setattr(repo, "status", lambda: looked.append(1) or real_status())
-    report = repo.check()
-    check("state", report["state"], DirectoryState.OK)
-    check("看了三次改动", len(looked), 3)
-    check("head 是最后一次看的", report["head"], "4")
+def test_status_tells_the_latest_commit_apart_from_none_yet(repo, tmp_path):
+    """_get_status_with_head: 有提交时给出完整的提交 id,还没有提交时是 None(不是字符串 (initial))"""
+    check("有提交", repo._get_status_with_head()[0], repo.head())
+    (tmp_path / "fresh").mkdir()
+    fresh = VersionedDirectory(tmp_path / "fresh")
+    fresh.init()
+    write(tmp_path / "fresh" / "f.txt", "x\n")
+    head, branch, changes = fresh._get_status_with_head()
+    check(
+        "还没有提交",
+        (head, branch, changes),
+        (None, "main", {"modified": [], "added": ["f.txt"], "deleted": []}),
+    )
 
 
 def test_check_says_so_when_looking_at_the_changes_fails(repo, monkeypatch):
     """check: 看改动时 git 出错是 UNREADABLE,带着 git 的话"""
+    real_git = VersionedDirectory._git
 
-    def broken():
-        raise VersionedDirectoryError("git on fire")
+    def broken(self, *args, **kwargs):
+        if args and args[0] == "status":
+            raise VersionedDirectoryError("git on fire")
+        return real_git(self, *args, **kwargs)
 
-    monkeypatch.setattr(repo, "status", broken)
+    monkeypatch.setattr(VersionedDirectory, "_git", broken)
     report = repo.check()
     check("state", report["state"], DirectoryState.UNREADABLE)
     check("error", report["error"], "git on fire")
@@ -1227,3 +1243,156 @@ def test_a_path_that_is_a_file_is_reported_as_not_a_directory(tmp_path):
             call()
         check_true("没说 git 没装", "not installed" not in str(info.value), str(info.value))
     check("check 说目录有问题", r.check()["state"], DirectoryState.NO_DIRECTORY)
+
+
+# ---- a name is a file name, not a pattern; nothing the repository holds is run -----------
+
+
+def test_restore_file_takes_the_name_as_it_is_and_not_as_a_pattern(repo):
+    """restore_file: 文件名里有通配符(x[12].db)时只还原这一个文件,不连带 x1.db、x2.db;提交也只动它"""
+    names = ["x[12].db", "x1.db", "x2.db"]
+    for n in names:
+        write(repo.path + "/src/" + n, "v1\n")
+    first = repo.commit("v1")
+    for n in names:
+        write(repo.path + "/src/" + n, "v2\n")
+    second = repo.commit("v2")
+    new = repo.restore_file(first, "src/x[12].db")
+    check_true("是新提交", new not in (first, second))
+    check(
+        "只还原了名字相同的那个",
+        {n: Path(repo.path, "src", n).read_text() for n in names},
+        {"x[12].db": "v1\n", "x1.db": "v2\n", "x2.db": "v2\n"},
+    )
+    check("提交只动了它", repo.changed_files(new), {"modified": ["src/x[12].db"], "added": [], "deleted": []})
+    step("文件名里带 * 和 ? 也一样")
+    for n in ("a*.db", "a1.db", "b?.db", "bc.db"):
+        write(repo.path + "/src/" + n, "v1\n")
+    third = repo.commit("v1 of the others")
+    for n in ("a*.db", "a1.db", "b?.db", "bc.db"):
+        write(repo.path + "/src/" + n, "v2\n")
+    repo.commit("v2 of the others")
+    repo.restore_file(third, "src/a*.db")
+    repo.restore_file(third, "src/b?.db")
+    check(
+        "只还原了名字相同的",
+        {n: Path(repo.path, "src", n).read_text() for n in ("a*.db", "a1.db", "b?.db", "bc.db")},
+        {"a*.db": "v1\n", "a1.db": "v2\n", "b?.db": "v1\n", "bc.db": "v2\n"},
+    )
+
+
+def test_a_file_with_pattern_characters_in_its_name_is_not_taken_for_a_change_to_the_others(repo):
+    """restore_file: 另一个文件有没提交的改动,不会因为名字能被通配符匹配到就被当成这个文件的改动"""
+    for n in ("x[12].db", "x1.db"):
+        write(repo.path + "/src/" + n, "v1\n")
+    first = repo.commit("v1")
+    for n in ("x[12].db", "x1.db"):
+        write(repo.path + "/src/" + n, "v2\n")
+    repo.commit("v2")
+    write(repo.path + "/src/x1.db", "unsaved\n")
+    repo.restore_file(first, "src/x[12].db")
+    check("x1.db 没提交的改动还在", Path(repo.path, "src", "x1.db").read_text(), "unsaved\n")
+    check("没提交的改动还是没提交", repo.status(), {"modified": ["src/x1.db"], "added": [], "deleted": []})
+
+
+def test_a_hook_or_a_program_in_the_config_of_the_repository_is_not_run(repo):
+    """_git: 仓库自己的钩子(post-commit、post-checkout)和 .git/config 里的 core.fsmonitor 都不执行"""
+    git_dir = Path(repo.path, ".git")
+    marker = Path(repo.path, "..", f"{Path(repo.path).name}-ran").resolve()
+    for name in ("post-commit", "post-checkout"):
+        hook = git_dir / "hooks" / name
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f"#!/bin/sh\necho {name} >> {marker}\n")
+        hook.chmod(0o755)
+    script = git_dir / "fsmonitor.sh"
+    script.write_text(f"#!/bin/sh\necho fsmonitor >> {marker}\nprintf '\\0'\n")
+    script.chmod(0o755)
+    with open(git_dir / "config", "a") as f:
+        f.write(f"[core]\n\tfsmonitor = {script}\n")
+    first = repo.head()
+    write(repo.path + "/src/a.db", "changed\n")
+    repo.commit("x")
+    repo.restore_file(first, "src/a.db")
+    repo.restore(first, force=True)
+    repo.check()
+    repo.status()
+    check_true("什么都没执行", not marker.exists(), marker.read_text() if marker.exists() else "")
+
+
+# ---- status() compares the latest commit with the directory, whatever was staged ---------
+
+
+def test_status_compares_the_latest_commit_with_the_directory_whatever_was_staged_by_hand(repo):
+    """status: 手动暂存过的文件,只看最新提交和目录:新增后又改、改后又删、新增后又删、git rm --cached 都分得对"""
+    head = repo.head()
+    nothing = {"modified": [], "added": [], "deleted": []}
+
+    step("新文件 add 之后又改了内容:对最新提交来说是新增")
+    write(repo.path + "/src/n.db", "n\n")
+    repo._git("add", "src/n.db")
+    write(repo.path + "/src/n.db", "n\nmore\n")
+    check("AM", repo.status(), {**nothing, "added": ["src/n.db"]})
+    repo.restore(head, force=True)
+
+    step("已有的文件改了并 add,之后又删掉:对最新提交来说是删除")
+    write(repo.path + "/src/a.db", "changed\n")
+    repo._git("add", "src/a.db")
+    os.remove(repo.path + "/src/a.db")
+    check("MD", repo.status(), {**nothing, "deleted": ["src/a.db"]})
+    repo.restore(head, force=True)
+
+    step("新文件 add 之后又删掉:最新提交里没有,目录里也没有,什么都不是")
+    write(repo.path + "/src/n.db", "n\n")
+    repo._git("add", "src/n.db")
+    os.remove(repo.path + "/src/n.db")
+    check("AD", repo.status(), nothing)
+    check("干净", repo.is_clean(), True)
+    check("check 也是", (repo.check()["state"], repo.check()["changes"]), (DirectoryState.OK, nothing))
+    check("restore 不会因此拒绝", repo.restore(head), head)
+
+    step("已有的文件 git rm --cached,文件还在目录里:既不是删除也不是新增")
+    repo._git("rm", "--cached", "--quiet", "src/a.db")
+    check("D. 加 ?", repo.status(), {**nothing, "modified": ["src/a.db"]})
+    repo.restore(head, force=True)
+    check("恢复后干净", repo.is_clean(), True)
+
+
+# ---- check() tells which branch HEAD is on, and judges nothing by it ---------------------
+
+
+def test_check_tells_the_branch_head_is_on_but_judges_nothing_by_it(repo, tmp_path):
+    """check: branch 是 HEAD 所在的分支(main、别的分支、(detached));只是告知,在别的分支上状态照样是 OK"""
+    head = repo.head()
+    report = repo.check()
+    check("正常是 main", (report["state"], report["branch"]), (DirectoryState.OK, "main"))
+    (tmp_path / "fresh").mkdir()
+    fresh = VersionedDirectory(tmp_path / "fresh")
+    fresh.init()
+    report = fresh.check()
+    check("还没有提交的新仓库也是 main", (report["state"], report["branch"]), (DirectoryState.NO_COMMIT, "main"))
+
+    step("手动切到另一个分支:告知,但不当成问题")
+    repo._git("checkout", "--quiet", "-b", "other")
+    report = repo.check()
+    check("在 other 上", (report["state"], report["branch"], report["head"]), (DirectoryState.OK, "other", head))
+
+    step("手动切到一个提交本身(分离 HEAD)")
+    repo._git("checkout", "--quiet", "--detach", head)
+    report = repo.check()
+    check("分离", (report["state"], report["branch"], report["head"]), (DirectoryState.OK, "(detached)", head))
+
+
+def test_check_has_no_branch_when_git_could_not_be_asked_or_read(repo, tmp_path, monkeypatch):
+    """check: 没有目录、没装 git、没有仓库、git 读不了、超时,branch 都是 None"""
+    check("没有目录", VersionedDirectory(tmp_path / "nope").check()["branch"], None)
+    (tmp_path / "plain").mkdir()
+    check("没有仓库", VersionedDirectory(tmp_path / "plain").check()["branch"], None)
+    with monkeypatch.context() as m:
+        m.setenv("PATH", "/nonexistent")
+        check("没装 git", repo.check()["branch"], None)
+    repo.timeout = 0.0001
+    check("超时", repo.check()["branch"], None)
+    repo.timeout = 10
+    Path(repo.path, ".git", "HEAD").write_text("garbage\n")
+    report = repo.check()
+    check("读不了", (report["state"], report["branch"]), (DirectoryState.UNREADABLE, None))
