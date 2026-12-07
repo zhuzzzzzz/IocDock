@@ -21,12 +21,6 @@ from core.ioc_state import get_state_manager
 from core.utils import get_now_str
 from core.versioned_directory import DirectoryState, VersionedDirectory
 
-# The name of an IOC is also the name of its directory and of its Docker service and
-# container, so it has to be valid for all of them: letters and digits, starting with a
-# letter (no "." or "_", which a service name does not take or takes only inside, and
-# no "-", which Docker joins names with), 2 to 63 characters (a container name has at
-# least 2, a service name at most 63). Upper case is allowed, for camel case names; two names
-# that differ only in case are still not allowed together (see _find_case_conflict()).
 NAME_PATTERN = re.compile(r"[a-zA-Z][a-zA-Z0-9]+")
 MAX_NAME_LENGTH = 63
 
@@ -86,18 +80,6 @@ def _content(issue):
 
 
 class IOC:
-    """One IOC: its state in the database, its config file and the version history
-    of its directory. IOC(name) opens an IOC that exists, IOC.create(name) makes a
-    new one.
-
-    The database and the directory are equally part of an IOC, and when only one of
-    them is there the IOC is opened all the same: a directory that is gone cannot be
-    put back, so refresh() reports it as a problem; a directory without a record gets
-    one, with the default state, and that repair is recorded as an issue of the IOC.
-
-    Opening an IOC only reads its record. The files are looked at by refresh(), which
-    a service calls over and over for every IOC (refresh_all()); call it yourself
-    when the state and issues must be up to date right now."""
 
     def __init__(self, name):
         check_name(name)
@@ -355,33 +337,12 @@ class IOC:
         Returns its path. A file already there raises FileExistsError and is left
         alone, a name that is not valid raises ValueError."""
         check_name(name)
-        path = os.path.join(directory or os.getcwd(), settings.CONFIG_FILE_NAME)
+        path = os.path.join(directory or os.getcwd(), f"{name}.yaml")
         IocConfig.create_template(path, build_type, name=name)
         return path
 
     @classmethod
     def create(cls, name, force=False):
-        """Make a new, empty IOC and return it: its directory with an empty src/,
-        a git repository without any commit yet, and its state in the database, with
-        an issue of the operation CREATE saying it was created. The config and the source files are
-        added afterwards. When a step fails what this call made is removed again and
-        IocInitError is raised.
-
-        The whole job is done inside one write transaction of the database, from
-        looking at what is there to the commit. Another process that wants to write
-        about this IOC, for instance by opening it while only the directory is there,
-        waits for it to end and then finds the complete IOC.
-
-        A name that is not valid raises ValueError. A name that is taken raises
-        IocExistsError, and nothing is touched: an IOC whose name differs from it
-        only in case (in the database or as a directory) always, even with `force`,
-        a complete IOC always, and one that has only half of itself unless `force`
-        is given:
-          - only a record: the directory is made again and the record is reset to
-            the default state, its old issues gone;
-          - only a directory: it is kept as it is, with what is in it (an existing
-            src/ and git repository too); what is missing is added, and it gets a
-            record."""
         check_name(name)
         state_manager = get_state_manager()
         dir_path = cls._dir_of(name)
@@ -400,7 +361,7 @@ class IOC:
                         raise IocExistsError(
                             _PRESENCE_MESSAGES[presence].format(name=name, path=dir_path)
                         )
-                    os.makedirs(settings.IOCS_DIR, exist_ok=True)
+                    os.makedirs(settings.IOC_REPOSITORY_HOME, exist_ok=True)
                     if presence != "no_record":
                         try:
                             os.mkdir(dir_path)  # fails if there is one, whoever made it
@@ -465,13 +426,13 @@ class IOC:
     def _find_case_conflict(cls, name):
         """The name of an IOC that differs from `name` only in case, or None. The
         IOCs looked at are the records of the database and the directories of
-        IOCS_DIR (a name is the name of its directory, so every directory counts, one
+        IOC_REPOSITORY_HOME (a name is the name of its directory, so every directory counts, one
         without a record too); files are not IOCs. The same name is not a conflict,
         that is check_presence()'s business. Run inside the transaction of create()."""
         lower = name.lower()
         taken = set(get_state_manager().list_iocs())
         try:
-            with os.scandir(settings.IOCS_DIR) as entries:
+            with os.scandir(settings.IOC_REPOSITORY_HOME) as entries:
                 taken.update(e.name for e in entries if e.is_dir())
         except FileNotFoundError:
             pass
@@ -479,4 +440,4 @@ class IOC:
 
     @staticmethod
     def _dir_of(name):
-        return os.path.join(settings.IOCS_DIR, name)
+        return os.path.join(settings.IOC_REPOSITORY_HOME, name)

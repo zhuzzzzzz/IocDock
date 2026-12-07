@@ -1,5 +1,5 @@
 from pydantic import BaseModel, ConfigDict, model_validator
-from enum import StrEnum
+from enum import Enum
 
 
 class _ConfigModel(BaseModel):
@@ -77,13 +77,13 @@ class _Src(BaseModel):
     other_files: list[str]
 
 
-class IssueLevel(StrEnum):
+class IssueLevel(str, Enum):
     INFO = "info"
     WARNING = "warning"
     ERROR = "error"
 
 
-class IssueSource(StrEnum):
+class IssueSource(str, Enum):
     # the state of the IOC as the self-check sees it now: what is wrong. Every scan
     # works all of it out again and replaces what was there, so a problem that is
     # gone is gone from the list, and it says nothing about what happened in between
@@ -95,7 +95,7 @@ class IssueSource(StrEnum):
     OPERATION = "operation"
 
 
-class IssueCode(StrEnum):
+class IssueCode(str, Enum):
     """What kind of problem (source CHECK), what was repaired (source REPAIR) or which
     operation (source OPERATION) an issue is about. The code is what identifies an
     issue, not its message, which is for people to read and may be reworded."""

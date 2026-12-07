@@ -5,6 +5,9 @@ class IocNotFoundError(Exception):
 class IocInitError(Exception):
     pass
 
+class IocExistsError(Exception):
+    pass
+
 
 class VersionedDirectoryError(Exception):
     pass
@@ -28,5 +31,4 @@ class UncommittedChangesError(VersionedDirectoryError):
         self.changes = changes
 
 
-class IocExistsError(Exception):
-    pass
+

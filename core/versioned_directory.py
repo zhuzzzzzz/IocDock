@@ -6,7 +6,7 @@ import subprocess
 import time
 from contextlib import contextmanager
 from datetime import datetime
-from enum import StrEnum
+from enum import Enum
 
 from core.exceptions import (
     GitTimeoutError,
@@ -15,14 +15,10 @@ from core.exceptions import (
     VersionedDirectoryError,
 )
 
-# How many of the newest commits history() and show_history() give when they are not
-# told how many (limit=None)
 DEFAULT_HISTORY_LIMIT = 100
 
 
-class DirectoryState(StrEnum):
-    """How a directory stands as a repository, see VersionedDirectory.check(). The
-    states are the answers to its questions, asked in this order."""
+class DirectoryState(str, Enum):
 
     NO_DIRECTORY = "no_directory"  # the directory is not there, or is not a directory
     NO_GIT = "no_git"  # git is not installed, or not in PATH
@@ -33,8 +29,6 @@ class DirectoryState(StrEnum):
     OK = "ok"  # it has a latest commit, and what differs from it is known
 
 
-# the states of check() in which git could not tell whether the repository is sound:
-# nothing is known about it, and it is not known to be broken
 _UNKNOWN_STATES = (
     DirectoryState.NO_DIRECTORY,
     DirectoryState.NO_GIT,
