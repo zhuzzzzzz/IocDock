@@ -62,7 +62,11 @@ def _build_subparsers(nodes: dict, parent: argparse.ArgumentParser, depth: int) 
     for name, node in nodes.items():
         if name.startswith("_"):
             continue
-        p = sub.add_parser(name, help=node.get("_help", ""))
+        p = sub.add_parser(
+            name,
+            help=node.get("_help", ""),
+            aliases=node.get("_aliases", []),
+        )
         # 如果有 handler, 添加参数
         if "_handler" in node:
             for flags, kwargs in node.get("_args", []):
@@ -77,7 +81,6 @@ def dispatch(command_table: dict, argv: list[str] | None = None) -> int:
     """解析命令并执行. 返回退出码."""
     parser = build_parser(command_table)
     args = parser.parse_args(argv)
-    print(f"解析结果: {args}")
 
     # 收集用户实际输入的命令路径
     path = _extract_path(args)
@@ -90,11 +93,21 @@ def dispatch(command_table: dict, argv: list[str] | None = None) -> int:
     node = command_table
     target_parser = parser
     for step in path:
-        if step not in node:
-            target_parser.print_help()
-            return 0
-        node = node[step]
-        target_parser = _find_subparser(target_parser, step)
+        # 先按主名查
+        if step in node:
+            actual_key = step
+        else:
+            # 反向查别名: 当前层所有节点的 _aliases 里谁包含 step
+            actual_key = None
+            for k, v in node.items():
+                if not k.startswith("_") and step in v.get("_aliases", []):
+                    actual_key = k
+                    break
+            if actual_key is None:
+                target_parser.print_help()
+                return 0
+        node = node[actual_key]
+        target_parser = _find_subparser(target_parser, actual_key)
         if target_parser is None:
             target_parser = parser
             break
@@ -104,8 +117,13 @@ def dispatch(command_table: dict, argv: list[str] | None = None) -> int:
         target_parser.print_help()
         return 0
 
+    handler = node["_handler"]
+    if not callable(handler):
+        print(f"命令的 _handler 不是 callable", file=sys.stderr)
+        return 1
+
     try:
-        result = node["_handler"](args)
+        result = handler(args)
         if isinstance(result, bool):
             return 0 if result else 1
         if isinstance(result, int):
@@ -130,9 +148,15 @@ def _extract_path(args: argparse.Namespace) -> list[str]:
 def _find_subparser(
     parser: argparse.ArgumentParser, name: str
 ) -> argparse.ArgumentParser | None:
-    """在 parser 的子命令中找到名为 name 的 subparser."""
+    """在 parser 的子命令中找到名为 name 的 subparser (兼容别名)."""
     for action in parser._actions:
         if isinstance(action, argparse._SubParsersAction):
+            # 先按主名查
             if name in action.choices:
                 return action.choices[name]
+            # 再按别名查 (argparse 3.2+ 支持 _aliases)
+            for main_name, sp in action.choices.items():
+                aliases = getattr(sp, '_aliases', [])
+                if name in aliases:
+                    return sp
     return None
