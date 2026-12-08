@@ -32,6 +32,7 @@ class IocCommands:
     @staticmethod
     def create_template(args):
         from core.ioc import IOC
+
         IocCommands._batch_exec(
             args.name,
             action=lambda n: IOC.create_template(n, args.type),
@@ -41,6 +42,7 @@ class IocCommands:
     @staticmethod
     def create_project(args):
         from core.ioc import IOC
+
         IocCommands._batch_exec(
             args.name,
             action=lambda n: IOC.create(n, force=args.force),
@@ -64,6 +66,7 @@ class IocCommands:
     @staticmethod
     def list(args):
         from core.ioc_state import get_state_manager
+
         sm = get_state_manager()
         names = sm.list_iocs()
         print(" ".join(names))
@@ -72,6 +75,10 @@ class IocCommands:
 
     @staticmethod
     def project_config_show(args):
+        pass
+
+    @staticmethod
+    def project_config_edit(args):
         pass
 
     @staticmethod
@@ -91,7 +98,7 @@ class IocCommands:
     # --- apply ---
 
     @staticmethod
-    def project_apply(args):
+    def project_config_apply(args):
         pass
 
 
@@ -101,36 +108,29 @@ COMMANDS = {
         "create": {
             "_help": "创建 IOC 模板或 IOC 项目",
             "template": {
-                "_help": "创建 IOC 项目配置模板",
+                "_help": "创建 IOC 项目配置模板, 将在当前路径生成一份 IOC 项目的 YAML 配置文件",
                 "_handler": IocCommands.create_template,
                 "_args": [
-                    (["name"], dict(nargs="+", help="IOC 名称")),
-                    (
-                        ["--type", "-t"],
-                        dict(
-                            help="构建 IOC 的模板类型",
-                            default="",
-                            choices=["", "modbus", "stream_device"],
-                        ),
-                    ),
-                    (["--force", "-f"], dict(action="store_true", help="强制覆盖创建")),
+                    (["name"], dict(nargs="+", help="IOC 项目名称")), # fmt: skip
+                    (["--type", "-t"], dict(help="构建 IOC 的模板类型", default="", choices=["", "modbus", "stream_device"])), # fmt: skip
+                    (["--force", "-f"], dict(action="store_true", help="强制覆盖创建")), # fmt: skip
                 ],
             },
             "project": {
                 "_help": "创建 IOC 项目",
                 "_handler": IocCommands.create_project,
                 "_args": [
-                    (["name"], dict(nargs="+", help="IOC 名称")),
-                    (["--force", "-f"], dict(action="store_true", help="强制覆盖创建")),
+                    (["name"], dict(nargs="+", help="IOC 项目名称")), # fmt: skip
+                    (["--force", "-f"], dict(action="store_true", help="强制覆盖创建")), # fmt: skip
                 ],
             },
             "copy": {
                 "_help": "复制 IOC 项目",
                 "_handler": IocCommands.copy_project,
                 "_args": [
-                    (["src"], dict(help="源 IOC 项目名称")),
-                    (["dest"], dict(help="新 IOC 项目名称")),
-                    (["--force", "-f"], dict(action="store_true", help="强制覆盖创建")),
+                    (["src"], dict(help="源 IOC 项目名称")), # fmt: skip
+                    (["dest"], dict(help="新 IOC 项目名称")), # fmt: skip
+                    (["--force", "-f"], dict(action="store_true", help="强制覆盖创建")), # fmt: skip
                 ],
             },
         },
@@ -139,23 +139,29 @@ COMMANDS = {
             "_aliases": ["del", "remove"],
             "_handler": IocCommands.delete_project,
             "_args": [
-                (["name"], dict(nargs="+", help="IOC 名称")),
+                (["name"], dict(nargs="+", help="IOC 项目名称")), # fmt: skip
+                (["--force", "-f"], dict(action="store_true", help="强制删除")), # fmt: skip
+                (["--prune", "-p"], dict(action="store_true", help="彻底删除")), # fmt: skip
             ],
         },
         "rename": {
             "_help": "重命名 IOC 项目",
             "_handler": IocCommands.rename_project,
             "_args": [
-                (["src"], dict(help="旧 IOC 项目名称")),
-                (["dest"], dict(help="新 IOC 项目名称")),
+                (["src"], dict(help="旧 IOC 项目名称")), # fmt: skip
+                (["dest"], dict(help="新 IOC 项目名称")), # fmt: skip
             ],
         },
         "list": {
-            "_help": "列出所有受管理的 IOC 项目",
+            "_help": "列出所有符合条件的 IOC 项目",
             "_aliases": ["ls"],
             "_handler": IocCommands.list,
             "_args": [
-                (["--status", "-s"], dict(help="按状态过滤", default="")),
+                (["--panel", "-p"], dict(action="store_true", help="以信息面板形式显示 IOC 项目")), # fmt: skip
+                (["--description", "-d"], dict(action="store_true", help="仅显示 IOC 项目描述信息")), # fmt: skip
+                (["--filter", "-f"], dict(action="append", help="过滤器(key=value, 可多次使用)", default=[])), # fmt: skip
+                (["--regex-match", "-r"], dict(action="store_true", help="基于正则表达式匹配过滤器")), # fmt: skip
+                (["--list-from"], dict(nargs="+", help="从给定源列表中筛选 IOC 项目")), # fmt: skip
             ],
         },
         "config": {
@@ -164,14 +170,29 @@ COMMANDS = {
                 "_help": "显示 IOC 项目配置",
                 "_handler": IocCommands.project_config_show,
                 "_args": [
-                    (["name"], dict(nargs="+", help="IOC 名称")),
+                    (["name"], dict(nargs="+", help="IOC 项目名称")), # fmt: skip
+                    (["--regex-match", "-r"], dict(action="store_true", help="基于正则表达式匹配 IOC 项目名称")), # fmt: skip
+                ],
+            },
+            "edit": {
+                "_help": "编辑 IOC 项目配置文件",
+                "_handler": IocCommands.project_config_edit,
+                "_args": [
+                    (["name"], dict(help="IOC 项目名称")), # fmt: skip
                 ],
             },
             "update": {
-                "_help": "更新 IOC 项目配置",
+                "_help": "从文件更新 IOC 项目配置文件",
                 "_handler": IocCommands.project_config_update,
                 "_args": [
-                    (["name"], dict(nargs="+", help="IOC 名称")),
+                    (["path"], dict(help="要更新的 IOC 项目配置文件路径")), # fmt: skip
+                ],
+            },
+            "apply": {
+                "_help": "从文件应用 IOC 项目配置文件, 生成可部署项目",
+                "_handler": IocCommands.project_config_apply,
+                "_args": [
+                    (["path"], dict(help="要应用的 IOC 项目配置文件路径")), # fmt: skip
                 ],
             },
         },
@@ -182,23 +203,16 @@ COMMANDS = {
                 "_help": "添加 IOC 项目源文件",
                 "_handler": IocCommands.project_add_src,
                 "_args": [
-                    (["name"], dict(nargs="+", help="IOC 名称")),
+                    (["name"], dict(nargs="+", help="IOC 项目名称")), # fmt: skip
                 ],
             },
             "delete-src": {
                 "_help": "删除 IOC 项目源文件",
                 "_handler": IocCommands.project_delete_src,
                 "_args": [
-                    (["name"], dict(nargs="+", help="IOC 名称")),
+                    (["name"], dict(nargs="+", help="IOC 项目名称")), # fmt: skip
                 ],
             },
-        },
-        "apply": {
-            "_help": "应用 IOC 项目配置文件生成可部署项目",
-            "_handler": IocCommands.project_apply,
-            "_args": [
-                (["name"], dict(nargs="+", help="IOC 名称")),
-            ],
         },
     },
 }
