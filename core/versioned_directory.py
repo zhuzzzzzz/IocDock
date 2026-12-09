@@ -462,13 +462,13 @@ class VersionedDirectory:
             changes[kind].append(path)
         return {kind: sorted(paths) for kind, paths in changes.items()}
 
-    def diff(self, commit=None, max_bytes=1_000_000):
+    def diff(self, commit=None, ref_commit=None, max_bytes=1_000_000):
         """Show what changed, as the text of a unified diff, for a person to read.
 
-        Without `commit`: the files of the directory against the latest commit. A new
-        file shows nothing (git does not know it yet; status() names it), and before the
-        first commit there is nothing to show. With `commit`: what that commit changed
-        (see changed_files()). A file that is not text only says that it differs.
+        对比模式:
+          - 都不传:         HEAD vs 工作区
+          - 只传 commit:    commit vs 工作区
+          - 都传:           ref_commit vs commit  (两个历史版本之间)
 
         A diff longer than `max_bytes` (None: no limit) is cut at the end of a line, and
         a last line says how much was left out. A byte that is not valid UTF-8 is
@@ -476,7 +476,8 @@ class VersionedDirectory:
 
         Raises:
             ValueError               `max_bytes` is not None or a whole number of 1 or
-                                     more, or `commit` is not written like an id
+                                     more, or `commit` / `ref_commit` is not written
+                                     like an id
             VersionedDirectoryError  there is no such commit"""
         if max_bytes is not None and (
             isinstance(max_bytes, bool)
@@ -487,15 +488,19 @@ class VersionedDirectory:
                 f"max_bytes is a whole number of 1 or more, or None, got {max_bytes!r}"
             )
         options = ["--no-renames", "--no-ext-diff", "--no-textconv", "--no-color"]
-        if commit is None:
+        if ref_commit is not None:
+            full_ref = self._resolve(ref_commit)
+            full_obj = self._resolve(commit) if commit else self.head()
+            if full_obj is None:
+                return ""
+            out = self._git("diff", *options, full_ref, full_obj).stdout
+        elif commit is None:
             if self.head() is None:
                 return ""
             out = self._git("diff", *options, "HEAD").stdout
         else:
             full = self._resolve(commit)
-            out = self._git(
-                "diff-tree", "-p", "--root", "--no-commit-id", *options, full
-            ).stdout
+            out = self._git("diff", *options, full).stdout
         text = out.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
         data = text.encode("utf-8")
         if max_bytes is None or len(data) <= max_bytes:

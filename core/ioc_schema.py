@@ -258,6 +258,12 @@ def _default_deploy():
 def new_config(name, build_type=None):
     if not isinstance(build_type, str):
         build_type = ""
+    if build_type.strip().lower() == "ramper":
+        return IocConfigSchema(
+            basic=_default_basic(name=name),
+            build=_modbus_build(),
+            deploy=_default_deploy(),
+        )
     if build_type.strip().lower() == "modbus":
         return IocConfigSchema(
             basic=_default_basic(name=name),
