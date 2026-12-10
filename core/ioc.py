@@ -15,6 +15,7 @@ from core.ioc_schema import (
     IssueEntry,
     IssueLevel,
     IssueSource,
+    _Src,
     new_state,
     sort_by_priority,
 )
@@ -26,7 +27,7 @@ NAME_PATTERN = re.compile(r"[a-zA-Z][a-zA-Z0-9]+")
 MAX_NAME_LENGTH = 63
 
 
-def check_name(name):
+def check_ioc_name(name):
     """Raise ValueError unless `name` can be the name of an IOC."""
     if (
         not isinstance(name, str)
@@ -40,9 +41,9 @@ def check_name(name):
 
 
 _PRESENCE_MESSAGES = {
-    "complete": "{name}: already exists",
-    "no_directory": "{name}: is in the database, but its directory is missing: {path}",
-    "no_record": "{name}: not in the database, but the directory {path} exists",
+    "intact": "{name}: already exists",
+    "dir_lost": "{name}: is in the database, but its directory is missing: {path}",
+    "record_lost": "{name}: not in the database, but the directory {path} exists",
 }
 
 _CASE_CONFLICT_MESSAGE = "{name}: differs only in case from the existing {other}"
@@ -59,21 +60,6 @@ def _is_utf8(path):
     return True
 
 
-def _name_issue(path):
-    """The issue of a file whose name is not valid UTF-8: the file is left out of the
-    check. Its odd bytes are shown as \\xNN, which is also how the user finds it."""
-    shown = path.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
-    return IssueEntry(
-        source=IssueSource.CHECK,
-        level=IssueLevel.WARNING,
-        code=IssueCode.FILE_NAME_INVALID,
-        target=shown,
-        message=f"{shown}: the name of the file is not valid UTF-8, the file is left out",
-        prompt="",
-        time=get_now_str(),
-    )
-
-
 def _content(issue):
     """What of an issue says that it changed: its time is not part of it, the time
     a problem was first seen does not change with it."""
@@ -83,102 +69,65 @@ def _content(issue):
 class IOC:
 
     def __init__(self, name):
-        check_name(name)
+        check_ioc_name(name)
         self.name = name
-        self.dir_path = self._dir_of(name)
+        self.dir_path = self._ioc_dir(name)
         self.config_path = os.path.join(self.dir_path, settings.CONFIG_FILE_NAME)
         self.src_path = os.path.join(self.dir_path, "src")
         self.state_manager = get_state_manager()
+        self.status = self.check_presence(name)
         self.config = IocConfig(path=self.config_path)
         self.repository = VersionedDirectory(self.dir_path)
         try:
             self.state_data = self.state_manager.read_ioc(name)
         except KeyError:
-            if not os.path.isdir(self.dir_path):
-                raise IocNotFoundError(name) from None
-            self._add_record()
-
-    def _add_record(self):
-        """A directory that has no record: make one, with the default state, and a
-        repair record saying so. Nothing in the directory is touched."""
-        message = (
-            _PRESENCE_MESSAGES["no_record"].format(name=self.name, path=self.dir_path)
-            + "; a record with the default state was made"
-        )
-        with self.state_manager.transaction():
-            if not self.state_manager.exists(self.name):  # else another process did
-                if not os.path.isdir(
-                    self.dir_path
-                ):  # and one that was being made failed
-                    raise IocNotFoundError(self.name)
-                self.state_manager.write_ioc(
-                    self.name, new_state().model_dump(exclude={"issues"})
-                )
-                self.state_manager.write_issues(
-                    self.name,
-                    [
-                        IssueEntry(
-                            source=IssueSource.REPAIR,
-                            level=IssueLevel.WARNING,
-                            code=IssueCode.RECORD_RESET,
-                            target="",
-                            message=message,
-                            prompt="",
-                            time=get_now_str(),
-                        )
-                    ],
-                )
-        self.state_data = self.state_manager.read_ioc(self.name)
+            self.state_data = None
 
     # --- 基础工具 --------------------------------------------------------------
 
     @staticmethod
-    def _dir_of(name):
+    def _ioc_dir(name):
         return os.path.join(settings.IOC_REPOSITORY_HOME, name)
 
     @classmethod
-    def check_presence(cls, name):
-        """How much of the IOC `name` is there. Only the first two are consistent:
-        "missing"       nothing: no record in the database, no directory
-        "complete"      a record in the database and its directory
-        "no_directory"  a record, but the directory is gone
-        "no_record"     a directory, but no record in the database"""
-        check_name(name)
-        registered = get_state_manager().exists(name)
-        has_dir = os.path.isdir(cls._dir_of(name))
-        if registered:
-            return "complete" if has_dir else "no_directory"
-        return "no_record" if has_dir else "missing"
+    def _find_case_conflict(cls, name):
+        lower = name.lower()
+        return next(
+            (n for n in cls.list_all_iocs() if n != name and n.lower() == lower), None
+        )
 
     @classmethod
-    def _find_case_conflict(cls, name):
-        """The name of an IOC that differs from `name` only in case, or None. The
-        IOCs looked at are the records of the database and the directories of
-        IOC_REPOSITORY_HOME (a name is the name of its directory, so every directory counts, one
-        without a record too); files are not IOCs. The same name is not a conflict,
-        that is check_presence()'s business. Run inside the transaction of create()."""
-        lower = name.lower()
-        taken = set(get_state_manager().list_iocs())
-        try:
-            with os.scandir(settings.IOC_REPOSITORY_HOME) as entries:
-                taken.update(e.name for e in entries if e.is_dir())
-        except FileNotFoundError:
-            pass
-        return next(
-            (n for n in sorted(taken) if n != name and n.lower() == lower), None
-        )
+    def list_all_iocs(cls):
+        os.makedirs(settings.IOC_REPOSITORY_HOME, exist_ok=True)
+        with os.scandir(settings.IOC_REPOSITORY_HOME) as entries:
+            return sorted(e.name for e in entries if e.is_dir())
+
+    @classmethod
+    def check_presence(cls, name):
+        """Check how much of the IOC `name` is present.
+        Returns one of four strings:
+        "absent"       nothing: no record in the database, no directory
+        "intact"       both present: a record in the database and its directory
+        "dir_lost"     database record exists, but the directory is gone
+        "record_lost"  directory exists, but no record in the database"""
+        check_ioc_name(name)
+        registered = get_state_manager().exists(name)
+        has_dir = os.path.isdir(cls._ioc_dir(name))
+        if registered:
+            return "intact" if has_dir else "dir_lost"
+        return "record_lost" if has_dir else "absent"
 
     # --- 状态巡检 --------------------------------------------------------------
 
     @classmethod
     def refresh_all(cls):
-        """refresh() every IOC that has a record, for a service that runs it every few
-        seconds. Returns {name: None or the exception it raised}: one IOC that cannot
-        be refreshed does not stop the others. Only the IOCs of the database are
-        visited, a directory without a record is left alone (opening it would make
-        a record for it, and one that is just being created has none yet)."""
+        """refresh() every IOC, for a service that runs it every few seconds.
+        Returns {name: None or the exception it raised}: one IOC that cannot be
+        refreshed does not stop the others. list_all_iocs() is the source, so a
+        directory without a database record is also refreshed and gets its record
+        written."""
         results = {}
-        for name in get_state_manager().list_iocs():
+        for name in cls.list_all_iocs():
             try:
                 cls(name).refresh()
                 results[name] = None
@@ -189,7 +138,6 @@ class IOC:
     def refresh(self):
         """Bring the record of the IOC up to date with what is on disk now, and
         return it (also in self.state_data):
-          - src_files: the files in src/, told apart by their suffix (settings);
           - issues: the directory being gone, the config file (missing, unreadable,
             invalid), a missing src/ or git repository, and every file that differs
             from the latest snapshot. All of those are worked out again and replace
@@ -198,7 +146,6 @@ class IOC:
             nothing changed.
         Nothing on disk is touched. A directory that is gone only gets its issue."""
         issues = []
-        src_files = None
         if not os.path.isdir(self.dir_path):
             issues.append(
                 IssueEntry(
@@ -206,7 +153,7 @@ class IOC:
                     level=IssueLevel.ERROR,
                     code=IssueCode.DIR_MISSING,
                     target="",
-                    message=_PRESENCE_MESSAGES["no_directory"].format(
+                    message=_PRESENCE_MESSAGES["dir_lost"].format(
                         name=self.name, path=self.dir_path
                     ),
                     prompt="",
@@ -215,15 +162,9 @@ class IOC:
             )
         else:
             issues += self._check_config()
-            src_files, src_issues = self._scan_src()
-            issues += src_issues
+            self._scan_src()  # 仅触发扫描, 结果不存 DB
             issues += self._check_repository()
         with self.state_manager.transaction():
-            if (
-                src_files is not None
-                and src_files != self.state_manager.read_ioc(self.name).src_files
-            ):
-                self.state_manager.write_ioc(self.name, {"src_files": src_files})
             self._replace_issues(issues)
         self.state_data = self.state_manager.read_ioc(self.name)
         return self.state_data
@@ -264,41 +205,6 @@ class IOC:
                 )
             ]
         return list(self.config.issues)
-
-    def _scan_src(self):
-        """The files directly in src/ (not hidden ones, not directories) as the three
-        lists of src_files, each sorted, and the issues of src/ itself (it cannot be
-        read, or the name of a file is not valid UTF-8: the file is left out)."""
-        try:
-            with os.scandir(self.src_path) as entries:
-                names = sorted(
-                    e.name
-                    for e in entries
-                    if e.is_file() and not e.name.startswith(".")
-                )
-        except OSError as e:
-            return (
-                new_state().src_files,
-                [
-                    IssueEntry(
-                        source=IssueSource.CHECK,
-                        level=IssueLevel.WARNING,
-                        code=IssueCode.SRC_UNREADABLE,
-                        target="src",
-                        message=f"cannot read the source directory {self.src_path}: {e}",
-                        prompt="",
-                        time=get_now_str(),
-                    )
-                ],
-            )
-        bad_names = [n for n in names if not _is_utf8(n)]
-        names = [n for n in names if _is_utf8(n)]
-        db = [n for n in names if n.endswith(settings.DB_FILE_SUFFIXES)]
-        protocol = [n for n in names if n.endswith(settings.PROTOCOL_FILE_SUFFIXES)]
-        other = [n for n in names if n not in db and n not in protocol]
-        return new_state().src_files.model_copy(
-            update={"db_files": db, "protocol_files": protocol, "other_files": other}
-        ), [_name_issue(f"src/{n}") for n in bad_names]
 
     def _check_repository(self):
         report = self.repository.check()
@@ -352,10 +258,8 @@ class IOC:
                             time=get_now_str(),
                         )
                     )
-                elif (
-                    kind != "deleted"
-                ):  # a file that is gone is not there to be told about
-                    issues.append(_name_issue(path))
+                elif kind != "deleted":
+                    pass  # non-UTF-8 path, skip
         return issues
 
     def _replace_issues(self, found):
@@ -388,9 +292,9 @@ class IOC:
 
     @classmethod
     def create(cls, name, force=False):
-        check_name(name)
+        check_ioc_name(name)
         state_manager = get_state_manager()
-        dir_path = cls._dir_of(name)
+        dir_path = cls._ioc_dir(name)
         src_path = os.path.join(dir_path, "src")
         made = []  # what this call made, so that it can be taken away again
         try:
@@ -402,19 +306,19 @@ class IOC:
                             _CASE_CONFLICT_MESSAGE.format(name=name, other=other)
                         )
                     presence = cls.check_presence(name)
-                    if presence == "complete" or (presence != "missing" and not force):
+                    if presence == "intact" or (presence != "absent" and not force):
                         raise IocExistsError(
                             _PRESENCE_MESSAGES[presence].format(
                                 name=name, path=dir_path
                             )
                         )
                     os.makedirs(settings.IOC_REPOSITORY_HOME, exist_ok=True)
-                    if presence != "no_record":
+                    if presence != "record_lost":
                         try:
                             os.mkdir(dir_path)  # fails if there is one, whoever made it
                         except FileExistsError:
                             raise IocExistsError(
-                                _PRESENCE_MESSAGES["no_record"].format(
+                                _PRESENCE_MESSAGES["record_lost"].format(
                                     name=name, path=dir_path
                                 )
                             ) from None
@@ -442,7 +346,7 @@ class IOC:
                                 target="",
                                 message=(
                                     "created"
-                                    if presence != "no_record"
+                                    if presence != "record_lost"
                                     else "created on the existing directory"
                                 ),
                                 prompt="",
@@ -472,7 +376,7 @@ class IOC:
             IocNotFoundError:         数据库无记录且目录不存在
         """
         presence = self.check_presence(self.name)
-        if presence == "missing":
+        if presence == "absent":
             raise IocNotFoundError(self.name)
 
         # 有目录时检查未提交改动
@@ -514,12 +418,12 @@ class IOC:
             ValueError: new_name 非法
             IocExistsError: 目标名已存在且 force=False
         """
-        check_name(new_name)
+        check_ioc_name(new_name)
         if new_name == self.name:
             return self
 
         state_manager = get_state_manager()
-        new_dir = self._dir_of(new_name)
+        new_dir = self._ioc_dir(new_name)
 
         with state_manager.transaction():
             other = self._find_case_conflict(new_name)
@@ -528,7 +432,7 @@ class IOC:
                     _CASE_CONFLICT_MESSAGE.format(name=new_name, other=other)
                 )
             presence = self.check_presence(new_name)
-            if presence != "missing" and not force:
+            if presence != "absent" and not force:
                 raise IocExistsError(
                     _PRESENCE_MESSAGES[presence].format(name=new_name, path=new_dir)
                 )
@@ -575,7 +479,7 @@ class IOC:
             ValueError: dest_name 非法
         """
         src = cls(src_name)
-        check_name(dest_name)
+        check_ioc_name(dest_name)
 
         # 1. 用 create() 造一个干净的新骨架
         dest = cls.create(dest_name, force=force)
@@ -602,6 +506,16 @@ class IOC:
         return dest
 
     # --- 源文件管理 --------------------------------------------------------------
+
+    def _scan_src(self):
+        with os.scandir(self.src_path) as entries:
+            names = sorted(
+                e.name for e in entries if e.is_file() and not e.name.startswith(".")
+            )
+        db = [n for n in names if n.endswith(settings.DB_FILE_SUFFIXES)]
+        protocol = [n for n in names if n.endswith(settings.PROTOCOL_FILE_SUFFIXES)]
+        other = [n for n in names if n not in db and n not in protocol]
+        return _Src(db_files=db, protocol_files=protocol, other_files=other)
 
     def src_list(self):
         """列出 src/ 下的文件, 按后缀分类. 返回 state_data.src_files."""

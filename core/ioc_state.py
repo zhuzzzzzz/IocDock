@@ -37,8 +37,7 @@ BEGIN;
 CREATE TABLE ioc (
     name      TEXT PRIMARY KEY,
     state     TEXT NOT NULL,
-    snapshot  TEXT NOT NULL,
-    src_files TEXT NOT NULL
+    snapshot  TEXT NOT NULL
 );
 CREATE TABLE issue (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -264,11 +263,6 @@ COMMIT;
         with self._txn(False) as conn:
             return conn.execute("SELECT 1 FROM ioc WHERE name = ?", (name,)).fetchone() is not None
 
-    def list_iocs(self):
-        """The names of all IOCs, sorted."""
-        with self._txn(False) as conn:
-            return [r[0] for r in conn.execute("SELECT name FROM ioc ORDER BY name")]
-
     def read_issues(self, name):
         """Only the issues of an IOC, oldest first, as IssueEntry. An IOC that is
         not there has none."""
@@ -352,4 +346,3 @@ def get_state_manager():
             manager.connect()
             _shared, _shared_pid = manager, os.getpid()
         return _shared
-

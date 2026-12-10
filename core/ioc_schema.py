@@ -105,11 +105,9 @@ class IssueCode(str, Enum):
     CONFIG_MISSING = "config_missing"
     CONFIG_UNREADABLE = "config_unreadable"
     CONFIG_INVALID = "config_invalid"  # target: the field
-    SRC_UNREADABLE = "src_unreadable"
     REPO_MISSING = "repo_missing"
     REPO_UNREADABLE = "repo_unreadable"
     FILE_CHANGED = "file_changed"  # target: the file
-    FILE_NAME_INVALID = "file_name_invalid"  # target: the file, left out of the check
     # source REPAIR
     RECORD_RESET = "record_reset"  # the directory was there, the record was lost
     # source OPERATION
@@ -176,7 +174,6 @@ def sort_by_priority(issues):
 class IocStateSchema(BaseModel):
     state: str
     snapshot: str
-    src_files: _Src
     issues: list[IssueEntry]
 
 
@@ -304,6 +301,5 @@ def new_state():
     return IocStateSchema(
         state="",
         snapshot="",
-        src_files=_Src(db_files=[], protocol_files=[], other_files=[]),
         issues=[],
     )

@@ -33,10 +33,10 @@ class IocCommands:
     def create_template(args):
         import os
         from core.ioc_config import IocConfig
-        from core.ioc import check_name
+        from core.ioc import check_ioc_name
 
         for n in args.name:
-            check_name(n)
+            check_ioc_name(n)
             path = os.path.join(os.getcwd(), f"{n}.yaml")
             try:
                 IocConfig.create_template(path, args.type, name=n)
@@ -93,10 +93,9 @@ class IocCommands:
 
     @staticmethod
     def list(args):
-        from core.ioc_state import get_state_manager
+        from core.ioc import IOC
 
-        sm = get_state_manager()
-        names = sm.list_iocs()
+        names = IOC.list_all_iocs()
         print(" ".join(names))
 
     @staticmethod
