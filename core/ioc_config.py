@@ -28,16 +28,11 @@ class IocConfig:
         return os.path.isfile(self.path)
 
     @staticmethod
-    def create_template(path, build_type, name=None):
-        """Write a config file made from a template to `path`, for the IOC `name`
-        (default: the name of the directory of `path`). A file already there raises
-        FileExistsError and is left alone."""
+    def create_template(path, type, name):
         if os.path.isfile(path):
             raise FileExistsError(path)
         buf = StringIO()
-        get_yaml_tool().dump(
-            new_config(name or get_dir_name(path), build_type=build_type).model_dump(), buf
-        )
+        get_yaml_tool().dump(new_config(name, type=type).model_dump(), buf)
         atomic_write(path, buf.getvalue())
 
     def load(self):

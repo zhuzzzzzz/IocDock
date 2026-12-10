@@ -40,14 +40,14 @@ class IocCommands:
             path = os.path.join(os.getcwd(), f"{n}.yaml")
             try:
                 IocConfig.create_template(path, args.type, name=n)
-                print(f"模板已生成: {path}")
+                print(f"生成文件: {path}")
             except FileExistsError:
                 if args.force:
                     os.remove(path)
                     IocConfig.create_template(path, args.type, name=n)
-                    print(f"模板已覆盖: {path}")
+                    print(f"覆盖文件: {path}")
                 else:
-                    print(f"跳过 (文件已存在): {path}")
+                    print(f"跳过(文件已存在): {path}")
 
     @staticmethod
     def create_project(args):
@@ -261,7 +261,7 @@ COMMANDS = {
                 "_handler": IocCommands.create_template,
                 "_args": [
                     (["name"], dict(nargs="+", help="IOC 项目名称")), # fmt: skip
-                    (["--type", "-t"], dict(help="构建 IOC 的模板类型", default="", choices=["", "ramper", "modbus", "stream_device"])), # fmt: skip
+                    (["--type", "-t"], dict(help="构建 IOC 的模板类型", default="", choices=["ramper", "modbus", "stream"])), # fmt: skip
                     (["--force", "-f"], dict(action="store_true", help="强制覆盖创建")), # fmt: skip
                 ],
             },

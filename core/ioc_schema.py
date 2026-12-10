@@ -180,73 +180,87 @@ class IocStateSchema(BaseModel):
     issues: list[IssueEntry]
 
 
-def _default_basic(name):
+def _construct_basic(name, description=""):
     return _Basic(
         name=name,
         host="swarm",
-        image="",
+        image="registry.iasf/ioc-exec:1.1.0",
         bin="ST-IOC",
-        description="",
+        description=description,
     )
 
 
-def _default_build():
-    return _Build(
-        modules=["autosave", "caputlog"],
-        db_load=[_DbLoadItem(file="example.db", macros={"ABC": "xxx:"})],
-        raw_cmd=_RawCmd(
-            cmd_before_dbload="",
-            cmd_at_dbload="",
-            cmd_after_iocinit="",
-        ),
-        file_copy=[],
-        epics_env={},
-        settings=_Settings(
-            report_info=True,
-            caputlog_json=False,
-        ),
-    )
+def _construct_build(name, type):
+    type = type.strip().lower()
+    if type == "ramper":
+        return _Build(
+            modules=["autosave", "caputlog", "status-ioc", "status-os"],
+            db_load=[_DbLoadItem(file="ramper.db", macros={"name": name})],
+            raw_cmd=_RawCmd(
+                cmd_before_dbload="",
+                cmd_at_dbload="",
+                cmd_after_iocinit="",
+            ),
+            file_copy=[],
+            epics_env={},
+            settings=_Settings(
+                report_info=True,
+                caputlog_json=False,
+            ),
+        )
+    elif type == "stream":
+        return _Build(
+            modules=[],
+            db_load=[],
+            raw_cmd=_RawCmd(
+                cmd_before_dbload="",
+                cmd_at_dbload="",
+                cmd_after_iocinit="",
+            ),
+            file_copy=[],
+            epics_env={},
+            settings=_Settings(
+                report_info=True,
+                caputlog_json=False,
+            ),
+        )
+    elif type == "modbus":
+        return _Build(
+            modules=[],
+            db_load=[],
+            raw_cmd=_RawCmd(
+                cmd_before_dbload="",
+                cmd_at_dbload="",
+                cmd_after_iocinit="",
+            ),
+            file_copy=[],
+            epics_env={},
+            settings=_Settings(
+                report_info=True,
+                caputlog_json=False,
+            ),
+        )
+    else:
+        return _Build(
+            modules=[],
+            db_load=[],
+            raw_cmd=_RawCmd(
+                cmd_before_dbload="",
+                cmd_at_dbload="",
+                cmd_after_iocinit="",
+            ),
+            file_copy=[],
+            epics_env={},
+            settings=_Settings(
+                report_info=True,
+                caputlog_json=False,
+            ),
+        )
 
 
-def _stream_device_build():
-    return _Build(
-        modules=["autosave", "caputlog"],
-        db_load=[_DbLoadItem(file="example.db", macros={"ABC": "xxx:"})],
-        raw_cmd=_RawCmd(
-            cmd_before_dbload="",
-            cmd_at_dbload="",
-            cmd_after_iocinit="",
-        ),
-        file_copy=[],
-        epics_env={},
-        settings=_Settings(
-            report_info=True,
-            caputlog_json=False,
-        ),
-    )
-
-
-def _modbus_build():
-    return _Build(
-        modules=["autosave", "caputlog"],
-        db_load=[_DbLoadItem(file="example.db", macros={"ABC": "xxx:"})],
-        raw_cmd=_RawCmd(
-            cmd_before_dbload="",
-            cmd_at_dbload="",
-            cmd_after_iocinit="",
-        ),
-        file_copy=[],
-        epics_env={},
-        settings=_Settings(
-            report_info=True,
-            caputlog_json=False,
-        ),
-    )
-
-
-def _default_deploy():
+def _construct_deploy(labels={}):
     return _Deploy(
-        labels={},
+        labels=labels,
         resources=_Resources(
             limits=_ResourceValues(cpus="1", memory="1G"),
             reservations=_ResourceValues(cpus="", memory=""),
@@ -255,32 +269,34 @@ def _default_deploy():
     )
 
 
-def new_config(name, build_type=None):
-    if not isinstance(build_type, str):
-        build_type = ""
-    if build_type.strip().lower() == "ramper":
+def new_config(name, type=None):
+    if not isinstance(type, str):
+        type = ""
+    else:
+        type = type.strip().lower()
+    if type == "ramper":
         return IocConfigSchema(
-            basic=_default_basic(name=name),
-            build=_modbus_build(),
-            deploy=_default_deploy(),
+            basic=_construct_basic(name=name, description="An example IOC that implements a ramp generator."), # fmt: skip
+            build=_construct_build(name=name, type="ramper"),
+            deploy=_construct_deploy(),
         )
-    if build_type.strip().lower() == "modbus":
+    if type == "modbus":
         return IocConfigSchema(
-            basic=_default_basic(name=name),
-            build=_modbus_build(),
-            deploy=_default_deploy(),
+            basic=_construct_basic(name=name, description="An example IOC for modbus device."),
+            build=_construct_build(name=name, type="modbus"),
+            deploy=_construct_deploy(),
         )
-    elif build_type.strip().lower() == "stream_device":
+    elif type == "stream":
         return IocConfigSchema(
-            basic=_default_basic(name=name),
-            build=_stream_device_build(),
-            deploy=_default_deploy(),
+            basic=_construct_basic(name=name, description="An example IOC for stream device."),
+            build=_construct_build(name=name, type="stream"),
+            deploy=_construct_deploy(),
         )
     else:
         return IocConfigSchema(
-            basic=_default_basic(name=name),
-            build=_default_build(),
-            deploy=_default_deploy(),
+            basic=_construct_basic(name=name),
+            build=_construct_build(name=name, type=type),
+            deploy=_construct_deploy(),
         )
 
 
