@@ -273,16 +273,38 @@ COMMIT;
             ).fetchall()
         return [IssueEntry(**dict(zip(IssueEntry.model_fields, row))) for row in rows]
 
+    @staticmethod
+    def prepare_issues(issues):
+        """Validate issues and escape lone surrogates for SQLite TEXT storage.
+
+        Unencodable characters become visible escape sequences; ordinary Unicode
+        is unchanged. Use this before comparing issues with stored records too."""
+        entries = []
+        for issue in issues:
+            entry = IssueEntry.model_validate(issue)
+            entries.append(
+                entry.model_copy(
+                    update={
+                        field: getattr(entry, field)
+                        .encode("utf-8", "backslashreplace")
+                        .decode("utf-8")
+                        for field in ("target", "message", "prompt", "time")
+                    }
+                )
+            )
+        return entries
+
     def write_issues(self, name, issues, append=False):
         """Replace the issues of an IOC with `issues`, or with append=True add them
         after the ones there. Issues are never de-duplicated. Issues of an IOC that
-        is not there raise sqlite3.IntegrityError.
+        is not there raise sqlite3.IntegrityError. Lone surrogates in text fields
+        are stored as visible escape sequences, rather than dropping the issue.
 
         Afterwards the issues of each source are cut down to its limit, in the
         same transaction (settings.MAX_REPAIR_RECORDS and MAX_OPERATION_RECORDS:
         the oldest records go; settings.MAX_CHECK_ISSUES: the ones that matter least
         go, see sort_by_priority())."""
-        entries = [IssueEntry.model_validate(i) for i in issues]
+        entries = self.prepare_issues(issues)
         with self._txn(True) as conn:
             if not append:
                 conn.execute("DELETE FROM issue WHERE ioc_name = ?", (name,))

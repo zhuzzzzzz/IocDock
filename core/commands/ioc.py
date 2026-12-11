@@ -169,8 +169,11 @@ class IocCommands:
         from core.ioc import IOC
 
         try:
-            IOC(args.name).src_add(args.file)
-            print(f"已向 {args.name} 添加 {len(args.file)} 个源文件")
+            result = IOC(args.name).src_add(args.file)
+            print(f"已向 {args.name} 添加 {len(result['success'])} 个源文件")
+            for failure in result["failed"]:
+                print(f"添加失败: {failure['file']}: {failure['error']}")
+            return not result["failed"]
         except Exception as e:
             print(f"添加失败: {e}")
             raise
@@ -180,8 +183,11 @@ class IocCommands:
         from core.ioc import IOC
 
         try:
-            IOC(args.name).src_delete(args.file)
-            print(f"已从 {args.name} 删除 {len(args.file)} 个源文件")
+            result = IOC(args.name).src_delete(args.file)
+            print(f"已从 {args.name} 删除 {len(result['success'])} 个源文件")
+            for failure in result["failed"]:
+                print(f"删除失败: {failure['file']}: {failure['error']}")
+            return not result["failed"]
         except Exception as e:
             print(f"删除失败: {e}")
             raise

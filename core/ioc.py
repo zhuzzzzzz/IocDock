@@ -49,17 +49,6 @@ _PRESENCE_MESSAGES = {
 _CASE_CONFLICT_MESSAGE = "{name}: differs only in case from the existing {other}"
 
 
-def _is_utf8(path):
-    """Whether `path` can be stored: a name from the file system that is not valid UTF-8
-    has its odd bytes as lone surrogates (see VersionedDirectory._git()), which neither the
-    JSON nor the database take."""
-    try:
-        path.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
-
-
 def _content(issue):
     """What of an issue says that it changed: its time is not part of it, the time
     a problem was first seen does not change with it."""
@@ -170,13 +159,6 @@ class IOC:
         return self.state_data
 
     def record_operation(self, level, code, message, target=""):
-        """Record the result of an operation the user did (a build, an export, ...),
-        as an issue of the source OPERATION. `code` is the operation (one of the
-        OPERATION_CODES of IssueCode) and `level` how it went: IssueLevel.INFO it
-        worked, WARNING it worked but with problems, ERROR it failed. `target` is
-        what it is about, for instance what it made. refresh() leaves it alone. Only
-        the newest settings.MAX_OPERATION_RECORDS of them are kept, the state manager
-        drops the oldest."""
         entry = IssueEntry(
             source=IssueSource.OPERATION,
             level=level,
@@ -246,20 +228,17 @@ class IOC:
         issues = []
         for kind in ("modified", "added", "deleted"):
             for path in status[kind]:
-                if _is_utf8(path):
-                    issues.append(
-                        IssueEntry(
-                            source=IssueSource.CHECK,
-                            level=IssueLevel.WARNING,
-                            code=IssueCode.FILE_CHANGED,
-                            target=path,
-                            message=f"{path}: {kind} since the snapshot {head[:8]}",
-                            prompt="",
-                            time=get_now_str(),
-                        )
+                issues.append(
+                    IssueEntry(
+                        source=IssueSource.CHECK,
+                        level=IssueLevel.WARNING,
+                        code=IssueCode.FILE_CHANGED,
+                        target=path,
+                        message=f"{path}: {kind} since the snapshot {head[:8]}",
+                        prompt="",
+                        time=get_now_str(),
                     )
-                elif kind != "deleted":
-                    pass  # non-UTF-8 path, skip
+                )
         return issues
 
     def _replace_issues(self, found):
@@ -270,6 +249,7 @@ class IOC:
         ones that matter most (sort_by_priority()), and they are cut before they are
         compared with what is there, or a `found` that is too long would never equal
         it. Nothing is written when nothing changed. Run inside a transaction."""
+        found = self.state_manager.prepare_issues(found)
         old = self.state_manager.read_issues(self.name)
         ours = [i for i in old if i.source is IssueSource.CHECK]
         kept = [i for i in old if i.source is not IssueSource.CHECK]
@@ -518,37 +498,49 @@ class IOC:
         return _Src(db_files=db, protocol_files=protocol, other_files=other)
 
     def src_list(self):
-        """列出 src/ 下的文件, 按后缀分类. 返回 state_data.src_files."""
-        self.refresh()
-        return self.state_data.src_files
+        return self._scan_src()
 
     def src_add(self, files, force=False):
-        """把本地文件拷贝进 src/, 并提交 git.
+        """把本地文件拷贝进 src/.
 
         files: list[str] — 本地绝对路径
-        force=True: 目标已存在时覆盖, 否则抛 FileExistsError
+        force=True: 目标已存在时覆盖, 否则记录失败
+        返回 {"success": [源文件路径], "failed": [{"file": 源文件路径, "error": 原因}]}.
+        单个文件操作失败后继续处理其余文件.
         """
-        copied = []
+        result = {"success": [], "failed": []}
         for f in files:
-            if not os.path.isfile(f):
-                raise FileNotFoundError(f"源文件不存在: {f}")
-            dest = os.path.join(self.src_path, os.path.basename(f))
-            if os.path.exists(dest) and not force:
-                raise FileExistsError(f"{dest} 已存在, 使用 force=True 覆盖")
-            shutil.copy2(f, dest)
-            copied.append(os.path.basename(f))
-        self.repository.commit(f"add src files: {', '.join(copied)}")
+            try:
+                if not os.path.isfile(f):
+                    raise FileNotFoundError(f"源文件不存在: {f}")
+                dest = os.path.join(self.src_path, os.path.basename(f))
+                if os.path.exists(dest) and not force:
+                    raise FileExistsError(f"{dest} 已存在, 使用 force=True 覆盖")
+                shutil.copy2(f, dest)
+            except OSError as e:
+                result["failed"].append({"file": f, "error": str(e)})
+            else:
+                result["success"].append(f)
+        return result
 
     def src_delete(self, files):
-        """从 src/ 删除指定文件 (文件名, 不是完整路径), 并提交 git."""
-        removed = []
+        """从 src/ 删除指定文件 (文件名, 不是完整路径).
+
+        返回 {"success": [文件名], "failed": [{"file": 文件名, "error": 原因}]}.
+        单个文件操作失败后继续处理其余文件.
+        """
+        result = {"success": [], "failed": []}
         for f in files:
-            target = os.path.join(self.src_path, f)
-            if not os.path.isfile(target):
-                raise FileNotFoundError(f"src/ 中不存在: {f}")
-            os.remove(target)
-            removed.append(f)
-        self.repository.commit(f"delete src files: {', '.join(removed)}")
+            try:
+                target = os.path.join(self.src_path, f)
+                if not os.path.isfile(target):
+                    raise FileNotFoundError(f"src/ 中不存在: {f}")
+                os.remove(target)
+            except OSError as e:
+                result["failed"].append({"file": f, "error": str(e)})
+            else:
+                result["success"].append(f)
+        return result
 
     # --- 配置文件管理 --------------------------------------------------------------
 
