@@ -111,43 +111,36 @@ class IOC:
 
     @classmethod
     def refresh_all(cls):
-        """Scan outside database transactions, then persist checks in batches."""
+        """Inspect IOC projects and register missing records."""
         manager = get_state_manager()
         registered = {record.name for record in manager.list_iocs()}
         names = sorted(set(cls.list_all_iocs()) | registered)
-        results, reports = {}, {}
+        results = {}
         for name in names:
             try:
                 ioc = cls(name)
-                issues = ioc._collect_check_issues()
-                status, message = ioc._check_status(issues)
+                ioc._collect_check_issues()
                 if not manager.exists(name):
                     ioc._register_missing_record()
-                reports[name] = (issues, get_now_str(), status, message)
+                results[name] = None
             except Exception as e:
                 results[name] = e
-        results.update(manager.replace_check_results(reports))
         return results
 
     def refresh(self):
-        """Persist a fresh check, replacing all previous CHECK messages."""
+        """Inspect and read IOC state, registering a missing record."""
         check_ioc_name(self.name)
-        issues = self._collect_check_issues()
+        self._collect_check_issues()
         with self.state_manager.transaction():
             if not self.state_manager.exists(self.name):
                 self._register_missing_record()
-            self._replace_issues(issues)
         self.state_data = self.state_manager.read_ioc(self.name)
         return self.state_data
 
     def _register_missing_record(self):
         if not os.path.isdir(self.dir_path):
             raise IocNotFoundError(self.name)
-        self.state_manager.create_ioc(self.name, issue=IssueEntry(
-            source=IssueSource.REPAIR, level=IssueLevel.INFO,
-            code=IssueCode.RECORD_RESET, message="recreated missing registration",
-            time=get_now_str(),
-        ))
+        self.state_manager.create_ioc(self.name)
 
     def _collect_check_issues(self):
         check_ioc_name(self.name)
@@ -267,12 +260,6 @@ class IOC:
                 )
         return issues
 
-    def _replace_issues(self, found):
-        status, message = self._check_status(found)
-        self.state_manager.replace_check_result(
-            self.name, found, get_now_str(), status=status, status_message=message,
-        )
-
     # --- 生命周期管理 --------------------------------------------------------------
 
     @classmethod
@@ -318,19 +305,9 @@ class IOC:
                     if not repository.is_initialized():
                         repository.init()
                         made.append(os.path.join(dir_path, ".git"))
-                    event = IssueEntry(
-                        source=IssueSource.OPERATION, level=IssueLevel.INFO,
-                        code=IssueCode.CREATE,
-                        message="created" if presence != "record_lost"
-                        else "created on the existing directory",
-                        time=get_now_str(),
-                    )
-                    if state_manager.exists(name):
-                        state_manager.append_issue(name, event)
-                    else:
+                    if not state_manager.exists(name):
                         state_manager.create_ioc(
-                            name, created_at=event.time if dir_path in made else None,
-                            issue=event,
+                            name, created_at=get_now_str() if dir_path in made else None,
                         )
                 except BaseException:
                     # undone before the lock is let go, so nobody sees the half
@@ -418,11 +395,7 @@ class IOC:
                     moved = True
                 elif not (force and os.path.isdir(new_dir) and manager.exists(self.name)):
                     raise IocNotFoundError(self.name)
-                manager.rename_ioc(self.name, new_name, issue=IssueEntry(
-                    source=IssueSource.OPERATION, level=IssueLevel.INFO,
-                    code=IssueCode.RENAME, message=f"renamed {self.name} to {new_name}",
-                    time=get_now_str(),
-                ))
+                manager.rename_ioc(self.name, new_name)
         except BaseException:
             if moved:
                 os.rename(new_dir, old_dir)

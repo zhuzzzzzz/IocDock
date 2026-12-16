@@ -8,13 +8,9 @@ from pydantic import AwareDatetime, TypeAdapter
 from core import settings
 from core.ioc_state_sql import SCHEMA_SQL, SCHEMA_VERSION
 from core.ioc_schema import (
-    IocStatus,
     IocStateSchema,
-    IssueCode,
-    IssueLevel,
     IssueEntry,
     IssueSource,
-    sort_by_priority,
 )
 
 
@@ -206,8 +202,6 @@ class IocStateManager:
     )
     _ISSUE_COLUMNS = ", ".join(IssueEntry.model_fields)
     _TIME_ADAPTER = TypeAdapter(AwareDatetime)
-    _COMMIT_ADAPTER = TypeAdapter(str)
-    _STATUS_ADAPTER = TypeAdapter(IocStatus)
     _MUTABLE_FIELDS = {
         "name",
         "status",
@@ -309,40 +303,24 @@ class IocStateManager:
             )
         return entries
 
-    def _event_entry(self, issue):
-        entry = self.prepare_issues([issue])[0]
-        if entry.source is IssueSource.CHECK:
-            raise ValueError(
-                "CHECK messages must be written with replace_check_result()"
-            )
-        return entry
-
-    def create_ioc(self, name, *, created_at=None, issue=None):
+    def create_ioc(self, name, *, created_at=None):
         """Write registration only and return its ID; IOC decides when to register."""
         time = (
             None
             if created_at is None
             else self._TIME_ADAPTER.validate_python(created_at)
         )
-        entry = None if issue is None else self._event_entry(issue)
         with self._txn(True) as conn:
             ioc_id = conn.execute(
                 "INSERT INTO ioc (name, created_at) VALUES (?, ?)",
                 (name, None if time is None else time.isoformat()),
             ).lastrowid
-            if entry is not None:
-                self._insert_event(conn, ioc_id, entry)
             return ioc_id
 
-    def rename_ioc(self, name, new_name, *, issue=None):
-        entry = None if issue is None else self._event_entry(issue)
-        if entry is not None and entry.code is not IssueCode.RENAME:
-            raise ValueError("rename_ioc() requires a RENAME issue")
+    def rename_ioc(self, name, new_name):
         with self._txn(True) as conn:
             ioc_id = self._select_id_by_name(conn, name)
             self._update_record(conn, ioc_id, name=new_name)
-            if entry is not None:
-                self._insert_event(conn, ioc_id, entry)
 
     def delete_ioc(self, name):
         with self._txn(True) as conn:
@@ -350,122 +328,9 @@ class IocStateManager:
             conn.execute("DELETE FROM ioc WHERE id = ?", (ioc_id,))
 
     def append_issue(self, name, issue):
-        entry = self._event_entry(issue)
+        entry = self.prepare_issues([issue])[0]
         with self._txn(True) as conn:
-            self._insert_event(conn, self._select_id_by_name(conn, name), entry)
-
-    def _prepare_check(self, name, issues, checked_at, status, status_message):
-        time = self._TIME_ADAPTER.validate_python(checked_at)
-        status = self._STATUS_ADAPTER.validate_python(status)
-        status_message = self._text(status_message)
-        entries = self.prepare_issues(issues)
-        if any(i.source is not IssueSource.CHECK for i in entries):
-            raise ValueError("replace_check_result() accepts only CHECK messages")
-        entries = [i.model_copy(update={"time": time}) for i in entries]
-        entries = sort_by_priority(entries)[: self._limit(IssueSource.CHECK)]
-        return name, entries, time, status, status_message
-
-    def replace_check_result(self, name, issues, checked_at, *, status, status_message):
-        """Replace the latest check; IOC supplies status and its explanation."""
-        report = self._prepare_check(name, issues, checked_at, status, status_message)
-        with self._txn(True) as conn:
-            self._replace_check(conn, *report)
-
-    def replace_check_results(self, reports, *, batch_size=100):
-        """Persist {name: (issues, checked_at, status, status_message)} in batches.
-
-        Validate before locking. Return {name: None or exception}, isolating each
-        IOC with a savepoint. A failure to begin/commit a batch is raised, so no
-        rolled-back batch can be reported as successful. Filesystem scans belong
-        to the caller and must finish before this method is called.
-        """
-        if type(batch_size) is not int or batch_size <= 0:
-            raise ValueError("batch_size must be a positive integer")
-        results, prepared = {}, []
-        for name, report in reports.items():
-            try:
-                prepared.append(self._prepare_check(name, *report))
-            except Exception as e:
-                results[name] = e
-        for offset in range(0, len(prepared), batch_size):
-            with self.transaction():
-                for report in prepared[offset : offset + batch_size]:
-                    name = report[0]
-                    try:
-                        with self._txn(True) as conn:
-                            self._replace_check(conn, *report)
-                    except Exception as e:
-                        results[name] = e
-                    else:
-                        results[name] = None
-        return results
-
-    def _replace_check(self, conn, name, entries, time, status, status_message):
-        ioc_id = self._select_id_by_name(conn, name)
-        self._update_record(
-            conn,
-            ioc_id,
-            status=status.value,
-            status_message=status_message,
-            checked_at=time.isoformat(),
-        )
-        self._delete_issues(conn, ioc_id, IssueSource.CHECK)
-        self._insert_entries(conn, ioc_id, entries)
-
-    def _success_payload(self, code, commit_id, time, message):
-        commit_id = self._COMMIT_ADAPTER.validate_python(commit_id)
-        if not commit_id.strip():
-            raise ValueError("commit_id cannot be empty")
-        time = self._TIME_ADAPTER.validate_python(time)
-        entry = self._event_entry(
-            IssueEntry(
-                source=IssueSource.OPERATION,
-                level=IssueLevel.INFO,
-                code=code,
-                message=message,
-                time=time,
-            )
-        )
-        return commit_id, time, entry
-
-    def record_build_success(
-        self, name, commit_id, time, message="build succeeded", *, status_message
-    ):
-        commit_id, time, entry = self._success_payload(
-            IssueCode.BUILD, commit_id, time, message
-        )
-        status_message = self._text(status_message)
-        with self._txn(True) as conn:
-            ioc_id = self._select_id_by_name(conn, name)
-            self._update_record(
-                conn,
-                ioc_id,
-                built_commit_id=commit_id,
-                built_at=time.isoformat(),
-                status=IocStatus.NORMAL.value,
-                status_message=status_message,
-            )
-            self._delete_issues(conn, ioc_id, IssueSource.CHECK, IssueSource.REPAIR)
-            self._insert_event(conn, ioc_id, entry)
-
-    def record_export_success(self, name, commit_id, time, message="export succeeded"):
-        commit_id, time, entry = self._success_payload(
-            IssueCode.EXPORT, commit_id, time, message
-        )
-        with self._txn(True) as conn:
-            ioc_id = self._select_id_by_name(conn, name)
-            self._update_record(
-                conn, ioc_id, exported_commit_id=commit_id, exported_at=time.isoformat()
-            )
-            self._insert_event(conn, ioc_id, entry)
-
-    @staticmethod
-    def _text(value):
-        return (
-            IocStateManager._COMMIT_ADAPTER.validate_python(value)
-            .encode("utf-8", "backslashreplace")
-            .decode("utf-8")
-        )
+            self._insert_entries(conn, self._select_id_by_name(conn, name), [entry])
 
     def _update_record(self, conn, ioc_id, **fields):
         if not fields or fields.keys() - self._MUTABLE_FIELDS:
@@ -473,14 +338,6 @@ class IocStateManager:
         assignments = ", ".join(f"{field} = ?" for field in fields)
         conn.execute(
             f"UPDATE ioc SET {assignments} WHERE id = ?", (*fields.values(), ioc_id)
-        )
-
-    @staticmethod
-    def _delete_issues(conn, ioc_id, *sources):
-        placeholders = ", ".join("?" for _ in sources)
-        conn.execute(
-            f"DELETE FROM issue WHERE ioc_id = ? AND source IN ({placeholders})",
-            (ioc_id, *(source.value for source in sources)),
         )
 
     def _insert_entries(self, conn, ioc_id, entries):
@@ -492,27 +349,6 @@ class IocStateManager:
                 for data in (entry.model_dump(mode="json") for entry in entries)
             ],
         )
-
-    def _insert_event(self, conn, ioc_id, entry):
-        limit = self._limit(entry.source)
-        self._insert_entries(conn, ioc_id, [entry])
-        conn.execute(
-            "DELETE FROM issue WHERE ioc_id = ? AND source = ? AND id NOT IN"
-            " (SELECT id FROM issue WHERE ioc_id = ? AND source = ? ORDER BY id DESC LIMIT ?)",
-            (ioc_id, entry.source.value, ioc_id, entry.source.value, limit),
-        )
-
-    @staticmethod
-    def _limit(source):
-        setting = {
-            IssueSource.CHECK: "MAX_CHECK_ISSUES",
-            IssueSource.REPAIR: "MAX_REPAIR_ISSUES",
-            IssueSource.OPERATION: "MAX_OPERATION_ISSUES",
-        }[source]
-        value = getattr(settings, setting)
-        if type(value) is not int or value < 0:
-            raise ValueError(f"{setting} must be a non-negative integer")
-        return value
 
 
 # The IocStateManager shared by everything in this process. It is connected the first
