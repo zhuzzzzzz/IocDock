@@ -24,6 +24,6 @@ PROTOCOL_FILE_SUFFIXES = (".proto",)
 #   did (build, export, ...): when there are more the oldest are dropped
 # - the problems the self-check found: when there are more, those of the lowest
 #   level are dropped first, and of one level the oldest ones
-MAX_REPAIR_RECORDS = 50
-MAX_OPERATION_RECORDS = 50
 MAX_CHECK_ISSUES = 100
+MAX_REPAIR_ISSUES = 100
+MAX_OPERATION_ISSUES = 100

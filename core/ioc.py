@@ -8,16 +8,17 @@ if __name__ == "__main__":
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core import settings
-from core.exceptions import IocExistsError, IocInitError, IocNotFoundError
+from core.exceptions import (
+    IocExistsError, IocInitError, IocNotFoundError, UncommittedChangesError,
+)
 from core.ioc_config import IocConfig
 from core.ioc_schema import (
+    IocStatus,
     IssueCode,
     IssueEntry,
     IssueLevel,
     IssueSource,
     _Src,
-    new_state,
-    sort_by_priority,
 )
 from core.ioc_state import get_state_manager
 from core.utils import get_now_str
@@ -49,28 +50,28 @@ _PRESENCE_MESSAGES = {
 _CASE_CONFLICT_MESSAGE = "{name}: differs only in case from the existing {other}"
 
 
-def _content(issue):
-    """What of an issue says that it changed: its time is not part of it, the time
-    a problem was first seen does not change with it."""
-    return (issue.level, issue.code, issue.target, issue.message, issue.prompt)
-
-
 class IOC:
 
     def __init__(self, name):
-        check_ioc_name(name)
+        """Bind project paths only; inspection and registration are explicit."""
         self.name = name
-        self.dir_path = self._ioc_dir(name)
+        self._bind_paths()
+        self.state_data = None
+
+    def _bind_paths(self):
+        self.dir_path = self._ioc_dir(self.name)
         self.config_path = os.path.join(self.dir_path, settings.CONFIG_FILE_NAME)
         self.src_path = os.path.join(self.dir_path, "src")
-        self.state_manager = get_state_manager()
-        self.status = self.check_presence(name)
         self.config = IocConfig(path=self.config_path)
         self.repository = VersionedDirectory(self.dir_path)
-        try:
-            self.state_data = self.state_manager.read_ioc(name)
-        except KeyError:
-            self.state_data = None
+
+    @property
+    def state_manager(self):
+        return get_state_manager()
+
+    @property
+    def presence(self):
+        return self.check_presence(self.name)
 
     # --- 基础工具 --------------------------------------------------------------
 
@@ -110,65 +111,90 @@ class IOC:
 
     @classmethod
     def refresh_all(cls):
-        """refresh() every IOC, for a service that runs it every few seconds.
-        Returns {name: None or the exception it raised}: one IOC that cannot be
-        refreshed does not stop the others. list_all_iocs() is the source, so a
-        directory without a database record is also refreshed and gets its record
-        written."""
-        results = {}
-        for name in cls.list_all_iocs():
+        """Scan outside database transactions, then persist checks in batches."""
+        manager = get_state_manager()
+        registered = {record.name for record in manager.list_iocs()}
+        names = sorted(set(cls.list_all_iocs()) | registered)
+        results, reports = {}, {}
+        for name in names:
             try:
-                cls(name).refresh()
-                results[name] = None
+                ioc = cls(name)
+                issues = ioc._collect_check_issues()
+                status, message = ioc._check_status(issues)
+                if not manager.exists(name):
+                    ioc._register_missing_record()
+                reports[name] = (issues, get_now_str(), status, message)
             except Exception as e:
                 results[name] = e
+        results.update(manager.replace_check_results(reports))
         return results
 
     def refresh(self):
-        """Bring the record of the IOC up to date with what is on disk now, and
-        return it (also in self.state_data):
-          - issues: the directory being gone, the config file (missing, unreadable,
-            invalid), a missing src/ or git repository, and every file that differs
-            from the latest snapshot. All of those are worked out again and replace
-            the earlier ones, so what was fixed is gone and what stays is not added
-            twice (it keeps the time it was first seen). Nothing is written when
-            nothing changed.
-        Nothing on disk is touched. A directory that is gone only gets its issue."""
-        issues = []
-        if not os.path.isdir(self.dir_path):
-            issues.append(
-                IssueEntry(
-                    source=IssueSource.CHECK,
-                    level=IssueLevel.ERROR,
-                    code=IssueCode.DIR_MISSING,
-                    target="",
-                    message=_PRESENCE_MESSAGES["dir_lost"].format(
-                        name=self.name, path=self.dir_path
-                    ),
-                    prompt="",
-                    time=get_now_str(),
-                )
-            )
-        else:
-            issues += self._check_config()
-            self._scan_src()  # 仅触发扫描, 结果不存 DB
-            issues += self._check_repository()
+        """Persist a fresh check, replacing all previous CHECK messages."""
+        check_ioc_name(self.name)
+        issues = self._collect_check_issues()
         with self.state_manager.transaction():
+            if not self.state_manager.exists(self.name):
+                self._register_missing_record()
             self._replace_issues(issues)
         self.state_data = self.state_manager.read_ioc(self.name)
         return self.state_data
 
-    def record_operation(self, level, code, message, target=""):
-        entry = IssueEntry(
-            source=IssueSource.OPERATION,
-            level=level,
-            code=code,
-            target=target,
-            message=message,
-            prompt="",
+    def _register_missing_record(self):
+        if not os.path.isdir(self.dir_path):
+            raise IocNotFoundError(self.name)
+        self.state_manager.create_ioc(self.name, issue=IssueEntry(
+            source=IssueSource.REPAIR, level=IssueLevel.INFO,
+            code=IssueCode.RECORD_RESET, message="recreated missing registration",
             time=get_now_str(),
-        )
-        self.state_manager.write_issues(self.name, [entry], append=True)
+        ))
+
+    def _collect_check_issues(self):
+        check_ioc_name(self.name)
+        if not os.path.isdir(self.dir_path):
+            return [IssueEntry(
+                source=IssueSource.CHECK, level=IssueLevel.ERROR,
+                code=IssueCode.DIR_MISSING,
+                message=_PRESENCE_MESSAGES["dir_lost"].format(
+                    name=self.name, path=self.dir_path),
+                time=get_now_str(),
+            )]
+        issues = self._check_config()
+        if not os.path.isdir(self.src_path):
+            issues.append(IssueEntry(
+                source=IssueSource.CHECK, level=IssueLevel.ERROR,
+                code=IssueCode.STRUCTURE_INVALID, target="src",
+                message=f"source directory not found: {self.src_path}", time=get_now_str(),
+            ))
+        issues += self._check_repository()
+        return issues
+
+    @staticmethod
+    def _check_status(entries):
+        errors = [i for i in entries if i.level is IssueLevel.ERROR]
+        warnings = [i for i in entries if i.level is IssueLevel.WARNING]
+        if errors:
+            status = IocStatus.ERROR
+            message = f"{len(errors)} 个错误"
+            if warnings:
+                message += f"，{len(warnings)} 个警告"
+            primary = errors[0]
+        elif warnings:
+            status = IocStatus.WARNING
+            message = f"{len(warnings)} 个警告"
+            primary = warnings[0]
+        else:
+            return IocStatus.NORMAL, "检查正常"
+        brief = next((line.strip() for line in primary.message.splitlines() if line.strip()), "")
+        if brief:
+            message += f"：{brief}"
+        return status, message if len(message) <= 200 else message[:197] + "..."
+
+    def record_operation(self, level, code, message, target=""):
+        self.state_manager.append_issue(self.name, IssueEntry(
+            source=IssueSource.OPERATION, level=level, code=code,
+            target=target, message=message, time=get_now_str(),
+        ))
         self.state_data = self.state_manager.read_ioc(self.name)
 
     def _check_config(self):
@@ -242,31 +268,10 @@ class IOC:
         return issues
 
     def _replace_issues(self, found):
-        """Make `found` the check issues of the IOC, and leave the repair and
-        operation records alone. An issue that was there before and is found again,
-        told by (code, target), keeps the time it was first seen, even when its
-        message changed. An issue found twice (the same file by two scans) is one. Of `found` no more than settings.MAX_CHECK_ISSUES stay, the
-        ones that matter most (sort_by_priority()), and they are cut before they are
-        compared with what is there, or a `found` that is too long would never equal
-        it. Nothing is written when nothing changed. Run inside a transaction."""
-        found = self.state_manager.prepare_issues(found)
-        old = self.state_manager.read_issues(self.name)
-        ours = [i for i in old if i.source is IssueSource.CHECK]
-        kept = [i for i in old if i.source is not IssueSource.CHECK]
-        found = list(
-            {_content(i): i for i in found}.values()
-        )  # found twice is one issue
-        first_seen = {}
-        for i in ours:
-            first_seen.setdefault((i.code, i.target), i.time)
-        found = [
-            i.model_copy(update={"time": first_seen.get((i.code, i.target), i.time)})
-            for i in found
-        ]
-        found = sort_by_priority(found)[: settings.MAX_CHECK_ISSUES]
-        if [_content(i) for i in ours] == [_content(i) for i in found]:
-            return
-        self.state_manager.write_issues(self.name, kept + found)
+        status, message = self._check_status(found)
+        self.state_manager.replace_check_result(
+            self.name, found, get_now_str(), status=status, status_message=message,
+        )
 
     # --- 生命周期管理 --------------------------------------------------------------
 
@@ -313,27 +318,20 @@ class IOC:
                     if not repository.is_initialized():
                         repository.init()
                         made.append(os.path.join(dir_path, ".git"))
-                    state_manager.write_ioc(
-                        name, new_state().model_dump(exclude={"issues"})
+                    event = IssueEntry(
+                        source=IssueSource.OPERATION, level=IssueLevel.INFO,
+                        code=IssueCode.CREATE,
+                        message="created" if presence != "record_lost"
+                        else "created on the existing directory",
+                        time=get_now_str(),
                     )
-                    state_manager.write_issues(
-                        name,
-                        [
-                            IssueEntry(
-                                source=IssueSource.OPERATION,
-                                level=IssueLevel.INFO,
-                                code=IssueCode.CREATE,
-                                target="",
-                                message=(
-                                    "created"
-                                    if presence != "record_lost"
-                                    else "created on the existing directory"
-                                ),
-                                prompt="",
-                                time=get_now_str(),
-                            )
-                        ],
-                    )  # replaces the issues there were, which were about files that are gone
+                    if state_manager.exists(name):
+                        state_manager.append_issue(name, event)
+                    else:
+                        state_manager.create_ioc(
+                            name, created_at=event.time if dir_path in made else None,
+                            issue=event,
+                        )
                 except BaseException:
                     # undone before the lock is let go, so nobody sees the half
                     for path in [dir_path] if dir_path in made else made:
@@ -343,7 +341,9 @@ class IOC:
             raise
         except Exception as e:
             raise IocInitError(f"{name}: {e}") from e
-        return cls(name)
+        ioc = cls(name)
+        ioc.state_data = state_manager.read_ioc(name)
+        return ioc
 
     def delete(self, force=False, prune=False):
         """删除 IOC.
@@ -366,9 +366,9 @@ class IOC:
                 raise UncommittedChangesError(
                     f"{self.name} 有未提交改动: "
                     + ", ".join(
-                        changes[k]
+                        path
                         for k in ("modified", "added", "deleted")
-                        if changes[k]
+                        for path in changes[k]
                     )
                     + ". 使用 force=True 强制删除",
                     changes,
@@ -392,62 +392,45 @@ class IOC:
                             os.remove(p)
 
     def rename(self, new_name, force=False):
-        """重命名 IOC (目录 + 数据库记录).
+        """Rename directory and registration while preserving project identity.
 
-        Raises:
-            ValueError: new_name 非法
-            IocExistsError: 目标名已存在且 force=False
+        force can finish registration after the directory was already renamed.
         """
         check_ioc_name(new_name)
         if new_name == self.name:
             return self
-
-        state_manager = get_state_manager()
-        new_dir = self._ioc_dir(new_name)
-
-        with state_manager.transaction():
-            other = self._find_case_conflict(new_name)
-            if other is not None:
-                raise IocExistsError(
-                    _CASE_CONFLICT_MESSAGE.format(name=new_name, other=other)
-                )
-            presence = self.check_presence(new_name)
-            if presence != "absent" and not force:
-                raise IocExistsError(
-                    _PRESENCE_MESSAGES[presence].format(name=new_name, path=new_dir)
-                )
-
-            # 1. 重命名磁盘目录
-            if os.path.isdir(self.dir_path):
-                # 先把旧目录的 .git 移到新目录路径
-                os.rename(self.dir_path, new_dir)
-                self.dir_path = new_dir
-            elif os.path.isdir(new_dir):
-                # force 模式下新目录已存在, 跳过 rename
-                pass
-            else:
-                raise IocNotFoundError(self.name)
-
-            # 2. 重新绑定路径相关属性
-            self.config_path = os.path.join(self.dir_path, settings.CONFIG_FILE_NAME)
-            self.src_path = os.path.join(self.dir_path, "src")
-            self.repository = VersionedDirectory(self.dir_path)
-            self.config = IocConfig(path=self.config_path)
-
-            # 3. 迁移数据库: 读旧记录 → 删旧记录 → 写新记录
-            if state_manager.exists(self.name):
-                old = state_manager.read_ioc(self.name)
-                issues = state_manager.read_issues(self.name)
-                state_manager.delete_ioc(self.name)
-                state_manager.write_ioc(
-                    new_name,
-                    {k: v for k, v in old.model_dump(exclude={"issues"}).items()},
-                )
-                state_manager.write_issues(new_name, issues)
-
-            self.name = new_name
-            self.state_data = state_manager.read_ioc(new_name)
-            return self
+        manager = self.state_manager
+        old_dir, new_dir = self.dir_path, self._ioc_dir(new_name)
+        moved = False
+        try:
+            with manager.transaction():
+                other = self._find_case_conflict(new_name)
+                if other is not None and other != self.name:
+                    raise IocExistsError(_CASE_CONFLICT_MESSAGE.format(name=new_name, other=other))
+                if manager.exists(new_name) and new_name.lower() != self.name.lower():
+                    raise IocExistsError(f"{new_name}: already registered")
+                if os.path.isdir(old_dir):
+                    if os.path.exists(new_dir):
+                        raise IocExistsError(f"{new_name}: directory already exists")
+                    if not manager.exists(self.name):
+                        self._register_missing_record()
+                    os.rename(old_dir, new_dir)
+                    moved = True
+                elif not (force and os.path.isdir(new_dir) and manager.exists(self.name)):
+                    raise IocNotFoundError(self.name)
+                manager.rename_ioc(self.name, new_name, issue=IssueEntry(
+                    source=IssueSource.OPERATION, level=IssueLevel.INFO,
+                    code=IssueCode.RENAME, message=f"renamed {self.name} to {new_name}",
+                    time=get_now_str(),
+                ))
+        except BaseException:
+            if moved:
+                os.rename(new_dir, old_dir)
+            raise
+        self.name = new_name
+        self._bind_paths()
+        self.state_data = manager.read_ioc(new_name)
+        return self
 
     @classmethod
     def copy(cls, src_name, dest_name, force=False):

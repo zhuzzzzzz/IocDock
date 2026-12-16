@@ -3,11 +3,15 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 
-from pydantic import TypeAdapter
+from pydantic import AwareDatetime, TypeAdapter
 
 from core import settings
+from core.ioc_state_sql import SCHEMA_SQL, SCHEMA_VERSION
 from core.ioc_schema import (
+    IocStatus,
     IocStateSchema,
+    IssueCode,
+    IssueLevel,
     IssueEntry,
     IssueSource,
     sort_by_priority,
@@ -15,58 +19,15 @@ from core.ioc_schema import (
 
 
 class IocStateManager:
-    """The state of the managed IOCs, kept in one SQLite database. The database
-    is the only record of that state, so it is never created or emptied behind
-    the caller's back: connect() on a missing database raises FileNotFoundError,
-    and IocStateManager.initialize() creates it.
+    """Persist IOC state without filesystem inspection or automatic registration.
 
-    IocStateManager() only records where the database is. connect() opens the connection,
-    once, and it is kept until close(). One instance can be shared by threads: every operation takes the instance lock for its whole
-    transaction. Other processes are kept out by SQLite itself; an operation that
-    waits longer than `timeout` seconds for them raises TimeoutError.
+    Construction is inert; connect() requires an existing, compatible database.
+    A connection is reused and protected by an RLock. Create a new manager after
+    fork; SQLite lock contention exceeding timeout is reported as TimeoutError.
+    """
 
-    An instance must not be carried across fork(): SQLite copies its lock state
-    into the child, which then finds the database locked for good. Start a new
-    process and build the instance there."""
-
-    SCHEMA_VERSION = 1
-    # the tables of the database. initialize() runs it, and it can be run by hand:
-    #   python3 -c "from core.ioc_state import IocStateManager; print(IocStateManager.SCHEMA_SQL)" | sqlite3 <db>
-    SCHEMA_SQL = f"""\
-BEGIN;
-CREATE TABLE ioc (
-    name      TEXT PRIMARY KEY,
-    state     TEXT NOT NULL,
-    snapshot  TEXT NOT NULL
-);
-CREATE TABLE issue (
-    id       INTEGER PRIMARY KEY AUTOINCREMENT,
-    ioc_name TEXT NOT NULL REFERENCES ioc(name) ON DELETE CASCADE,
-    source   TEXT NOT NULL,
-    level    TEXT NOT NULL,
-    code     TEXT NOT NULL,
-    target   TEXT NOT NULL,
-    message  TEXT NOT NULL,
-    prompt   TEXT NOT NULL,
-    time     TEXT NOT NULL
-);
-CREATE INDEX issue_by_ioc ON issue(ioc_name);
-PRAGMA user_version = {SCHEMA_VERSION};
-COMMIT;
-"""
-
-    def __init__(self, db_path=None, timeout=10):
-        self.db_path = os.path.abspath(db_path or settings.DEFAULT_DB_PATH)
-        self.timeout = timeout
-        self._lock = threading.RLock()
-        self._in_tx = False
-        self._conn = None
-        self._ident = None
-
-    def connect(self):
-        with self._lock:
-            if self._conn is None:
-                self._conn, self._ident = self._open()
+    SCHEMA_VERSION = SCHEMA_VERSION
+    SCHEMA_SQL = SCHEMA_SQL
 
     @classmethod
     def initialize(cls, db_path=None):
@@ -83,12 +44,27 @@ COMMIT;
             raise
         conn.close()
 
+    def __init__(self, db_path=None, timeout=10):
+        self.db_path = os.path.abspath(db_path or settings.DEFAULT_DB_PATH)
+        self.timeout = timeout
+        self._lock = threading.RLock()
+        self._in_tx = False
+        self._savepoint_id = 0
+        self._conn = None
+        self._ident = None
+
+    def connect(self):
+        with self._lock:
+            if self._conn is None:
+                self._conn, self._ident = self._open()
+
     def _open(self):
         path = self.db_path
         st = os.stat(path)  # a missing database raises FileNotFoundError
         conn = sqlite3.connect(
             path, timeout=self.timeout, isolation_level=None, check_same_thread=False
         )
+        conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute("PRAGMA synchronous = FULL")
@@ -101,12 +77,12 @@ COMMIT;
             result = conn.execute("PRAGMA quick_check").fetchone()[0]
             if result != "ok":
                 raise sqlite3.DatabaseError(f"integrity check failed: {result}")
+            self._validate_schema(conn)
         except sqlite3.DatabaseError as e:
             conn.close()
-            if self._is_database_busy(e):
-                raise TimeoutError(
-                    f"state database is busy for more than {self.timeout}s: {self.db_path}"
-                ) from e
+            translated = self._translate_error(e)
+            if translated is not e:
+                raise translated from e
             raise sqlite3.DatabaseError(f"{path}: {e}") from e
         except BaseException:
             conn.close()
@@ -130,59 +106,91 @@ COMMIT;
 
     @staticmethod
     def _is_database_busy(error):
-        """SQLite reports "the database stayed locked by another process for the
-        whole `timeout`" as a sqlite3.OperationalError, the same class as any other
-        operational error, so only its message tells them apart."""
-        return isinstance(error, sqlite3.OperationalError) and (
-            "locked" in str(error) or "busy" in str(error)
+        code = getattr(error, "sqlite_errorcode", None)
+        if code is not None:
+            return code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+        return isinstance(error, sqlite3.OperationalError) and any(
+            word in str(error).lower() for word in ("locked", "busy")
         )
+
+    def _translate_error(self, error):
+        if self._is_database_busy(error):
+            return TimeoutError(
+                f"state database is busy for more than {self.timeout}s: {self.db_path}"
+            )
+        return error
+
+    def _validate_schema(self, conn):
+        required = {
+            "ioc": set(IocStateSchema.model_fields) - {"issues"},
+            "issue": {"id", "ioc_id", *IssueEntry.model_fields},
+        }
+        for table, fields in required.items():
+            columns = {
+                row["name"]: row for row in conn.execute(f"PRAGMA table_info({table})")
+            }
+            missing = fields - columns.keys()
+            if missing:
+                raise sqlite3.DatabaseError(
+                    f"invalid {table} table: missing columns {', '.join(sorted(missing))}"
+                )
+            if columns["id"]["pk"] != 1 or columns["id"]["type"].upper() != "INTEGER":
+                raise sqlite3.DatabaseError(f"invalid {table} primary key")
+        foreign_keys = conn.execute("PRAGMA foreign_key_list(issue)").fetchall()
+        if not any(
+            row["table"] == "ioc"
+            and row["from"] == "ioc_id"
+            and row["to"] == "id"
+            and row["on_delete"].upper() == "CASCADE"
+            for row in foreign_keys
+        ):
+            raise sqlite3.DatabaseError(
+                "issue.ioc_id must reference ioc.id with ON DELETE CASCADE"
+            )
 
     @contextmanager
     def _txn(self, write):
-        """Internal. Makes one operation (one read or one write method) atomic:
-        its SQL either all takes effect or none of it does. Commits when the block
-        ends, rolls back if it raises. Every read/write method wraps its SQL in it:
-            with self._txn(False) as conn: ...   # a read
-            with self._txn(True) as conn: ...    # a write
-        Inside transaction() it does not start its own transaction, it joins that one.
-        """
+        """Reads join an outer transaction; writes retain independent rollback."""
         with self._lock:
-            if self._in_tx:
-                yield self._conn
-                return
-            self._ensure_open()
             conn = self._conn
+            point = None
+            if self._in_tx:
+                if not write:
+                    yield conn
+                    return
+                self._savepoint_id += 1
+                point = f"ioc_operation_{self._savepoint_id}"
+            else:
+                self._ensure_open()
+                conn = self._conn
+            started = False
             try:
-                conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            except sqlite3.OperationalError as e:
-                if self._is_database_busy(e):
-                    raise TimeoutError(
-                        f"state database is busy for more than {self.timeout}s: {self.db_path}"
-                    ) from e
-                raise
-            try:
+                conn.execute(
+                    f"SAVEPOINT {point}"
+                    if point
+                    else ("BEGIN IMMEDIATE" if write else "BEGIN")
+                )
+                started = True
                 yield conn
-                conn.execute("COMMIT")
+                conn.execute(f"RELEASE SAVEPOINT {point}" if point else "COMMIT")
             except BaseException as e:
-                try:
-                    conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
-                if self._is_database_busy(e):
-                    raise TimeoutError(
-                        f"state database is busy for more than {self.timeout}s: {self.db_path}"
-                    ) from e
+                if started:
+                    try:
+                        conn.execute(
+                            f"ROLLBACK TO SAVEPOINT {point}" if point else "ROLLBACK"
+                        )
+                        if point:
+                            conn.execute(f"RELEASE SAVEPOINT {point}")
+                    except sqlite3.Error:
+                        pass  # Cleanup must not hide the operation's original error.
+                translated = self._translate_error(e)
+                if translated is not e:
+                    raise translated from e
                 raise
 
     @contextmanager
     def transaction(self):
-        """For callers. Makes several operations atomic together: either all of
-        them take effect, or, if one raises, none does (the earlier ones are undone
-        too). Without it each call commits by itself, so the earlier ones would stay.
-            with state.transaction():
-                state.write_ioc("ioc-a", {"snapshot": "tracked"})
-                state.write_issues("ioc-a", [issue], append=True)
-        It cannot be nested."""
+        """Commit several operations together. Public transactions cannot nest."""
         with self._lock:
             if self._in_tx:
                 raise RuntimeError("a transaction cannot be nested in another one")
@@ -193,92 +201,99 @@ COMMIT;
                 finally:
                     self._in_tx = False
 
-    # the columns of the ioc table besides its name, with the schema's type for each.
-    # A column keeps the JSON text of its value; issues have a table of their own.
-    ADAPTERS = {
-        f: TypeAdapter(m.annotation)
-        for f, m in IocStateSchema.model_fields.items()
-        if f != "issues"
+    _IOC_COLUMNS = ", ".join(
+        field for field in IocStateSchema.model_fields if field != "issues"
+    )
+    _ISSUE_COLUMNS = ", ".join(IssueEntry.model_fields)
+    _TIME_ADAPTER = TypeAdapter(AwareDatetime)
+    _COMMIT_ADAPTER = TypeAdapter(str)
+    _STATUS_ADAPTER = TypeAdapter(IocStatus)
+    _MUTABLE_FIELDS = {
+        "name",
+        "status",
+        "status_message",
+        "checked_at",
+        "built_commit_id",
+        "built_at",
+        "exported_commit_id",
+        "exported_at",
     }
 
-    # the columns of the issue table but its id and ioc_name, in the order of the fields
-    _ISSUE_COLUMNS = ", ".join(IssueEntry.model_fields)
+    def _select_by_name(self, conn, name):
+        row = conn.execute(
+            f"SELECT {self._IOC_COLUMNS} FROM ioc WHERE name = ?", (name,)
+        ).fetchone()
+        if row is None:
+            raise KeyError(name)
+        return row
 
-    def read_ioc(self, name):
-        """The whole state of an IOC, its issues too, as an IocStateSchema. An IOC
-        that is not there raises KeyError."""
-        with self._txn(False) as conn:
-            row = conn.execute(
-                f"SELECT {', '.join(self.ADAPTERS)} FROM ioc WHERE name = ?", (name,)
-            ).fetchone()
-            if row is None:
-                raise KeyError(name)
-            issues = conn.execute(
-                f"SELECT {self._ISSUE_COLUMNS} FROM issue WHERE ioc_name = ? ORDER BY id",
-                (name,),
-            ).fetchall()
-        return IocStateSchema(
-            **{f: a.validate_json(t) for (f, a), t in zip(self.ADAPTERS.items(), row)},
-            issues=[
-                IssueEntry(**dict(zip(IssueEntry.model_fields, i))) for i in issues
-            ],
+    def _select_id_by_name(self, conn, name):
+        row = conn.execute("SELECT id FROM ioc WHERE name = ?", (name,)).fetchone()
+        if row is None:
+            raise KeyError(name)
+        return row["id"]
+
+    def _decode_record(self, row):
+        try:
+            return IocStateSchema.model_validate(dict(row))
+        except ValueError as e:
+            raise sqlite3.DatabaseError(
+                f"invalid IOC record in {self.db_path}: {e}"
+            ) from e
+
+    def _decode_issue(self, row):
+        try:
+            return IssueEntry.model_validate(
+                {field: row[field] for field in IssueEntry.model_fields}
+            )
+        except ValueError as e:
+            raise sqlite3.DatabaseError(f"invalid issue in {self.db_path}: {e}") from e
+
+    def _read_state(self, conn, row):
+        record = self._decode_record(row)
+        issues = conn.execute(
+            f"SELECT {self._ISSUE_COLUMNS} FROM issue WHERE ioc_id = ? ORDER BY id",
+            (record.id,),
+        ).fetchall()
+        return record.model_copy(
+            update={"issues": [self._decode_issue(i) for i in issues]}
         )
 
-    def write_ioc(self, name, values):
-        """Write the columns in `values` (a dict) of an IOC. An IOC that is not
-        there is added, and then values must have every column. Values are
-        validated first; if one is invalid nothing is written."""
-        if not isinstance(name, str) or not name:
-            raise ValueError("the name of an IOC is a non-empty string")
-        unknown = set(values) - set(self.ADAPTERS)
-        if unknown or not values:
-            raise ValueError(
-                f"write_ioc() takes one or more of {list(self.ADAPTERS)}, got {sorted(unknown) or 'none'}"
-            )
-        encoded = {}
-        for field, value in values.items():
-            adapter = self.ADAPTERS[field]
-            encoded[field] = adapter.dump_json(adapter.validate_python(value)).decode()
-        with self._txn(True) as conn:
-            changed = conn.execute(
-                f"UPDATE ioc SET {', '.join(f'{f} = ?' for f in encoded)} WHERE name = ?",
-                (*encoded.values(), name),
-            ).rowcount
-            if changed == 0:
-                conn.execute(
-                    f"INSERT INTO ioc (name, {', '.join(encoded)})"
-                    f" VALUES (?{', ?' * len(encoded)})",
-                    (name, *encoded.values()),
-                )
-
-    def delete_ioc(self, name):
-        """Remove an IOC with its issues."""
-        with self._txn(True) as conn:
-            if conn.execute("DELETE FROM ioc WHERE name = ?", (name,)).rowcount == 0:
-                raise KeyError(name)
-
-    def exists(self, name):
-        """Whether there is a record of the IOC `name`. Only that is looked at, not
-        its state."""
+    def read_ioc(self, name):
+        """只读取项目概要与三类消息；不存在时抛出 KeyError。"""
         with self._txn(False) as conn:
-            return conn.execute("SELECT 1 FROM ioc WHERE name = ?", (name,)).fetchone() is not None
+            return self._read_state(conn, self._select_by_name(conn, name))
 
-    def read_issues(self, name):
-        """Only the issues of an IOC, oldest first, as IssueEntry. An IOC that is
-        not there has none."""
+    def read_issues(self, name, source=None):
+        """读取指定类别；source=None 时读取三类消息。"""
+        source = None if source is None else IssueSource(source)
+        with self._txn(False) as conn:
+            ioc_id = self._select_id_by_name(conn, name)
+            sql = f"SELECT {self._ISSUE_COLUMNS} FROM issue WHERE ioc_id = ?"
+            params = [ioc_id]
+            if source is not None:
+                sql += " AND source = ?"
+                params.append(source.value)
+            rows = conn.execute(sql + " ORDER BY id", params).fetchall()
+            return [self._decode_issue(i) for i in rows]
+
+    def list_iocs(self):
         with self._txn(False) as conn:
             rows = conn.execute(
-                f"SELECT {self._ISSUE_COLUMNS} FROM issue WHERE ioc_name = ? ORDER BY id",
-                (name,),
+                f"SELECT {self._IOC_COLUMNS} FROM ioc ORDER BY name COLLATE NOCASE"
             ).fetchall()
-        return [IssueEntry(**dict(zip(IssueEntry.model_fields, row))) for row in rows]
+            return [self._decode_record(row) for row in rows]
+
+    def exists(self, name):
+        with self._txn(False) as conn:
+            return (
+                conn.execute("SELECT 1 FROM ioc WHERE name = ?", (name,)).fetchone()
+                is not None
+            )
 
     @staticmethod
     def prepare_issues(issues):
-        """Validate issues and escape lone surrogates for SQLite TEXT storage.
-
-        Unencodable characters become visible escape sequences; ordinary Unicode
-        is unchanged. Use this before comparing issues with stored records too."""
+        """校验消息；保留重复记录，转义 SQLite 无法编码的孤立代理字符。"""
         entries = []
         for issue in issues:
             entry = IssueEntry.model_validate(issue)
@@ -288,65 +303,216 @@ COMMIT;
                         field: getattr(entry, field)
                         .encode("utf-8", "backslashreplace")
                         .decode("utf-8")
-                        for field in ("target", "message", "prompt", "time")
+                        for field in ("target", "message", "prompt")
                     }
                 )
             )
         return entries
 
-    def write_issues(self, name, issues, append=False):
-        """Replace the issues of an IOC with `issues`, or with append=True add them
-        after the ones there. Issues are never de-duplicated. Issues of an IOC that
-        is not there raise sqlite3.IntegrityError. Lone surrogates in text fields
-        are stored as visible escape sequences, rather than dropping the issue.
+    def _event_entry(self, issue):
+        entry = self.prepare_issues([issue])[0]
+        if entry.source is IssueSource.CHECK:
+            raise ValueError(
+                "CHECK messages must be written with replace_check_result()"
+            )
+        return entry
 
-        Afterwards the issues of each source are cut down to its limit, in the
-        same transaction (settings.MAX_REPAIR_RECORDS and MAX_OPERATION_RECORDS:
-        the oldest records go; settings.MAX_CHECK_ISSUES: the ones that matter least
-        go, see sort_by_priority())."""
-        entries = self.prepare_issues(issues)
+    def create_ioc(self, name, *, created_at=None, issue=None):
+        """Write registration only and return its ID; IOC decides when to register."""
+        time = (
+            None
+            if created_at is None
+            else self._TIME_ADAPTER.validate_python(created_at)
+        )
+        entry = None if issue is None else self._event_entry(issue)
         with self._txn(True) as conn:
-            if not append:
-                conn.execute("DELETE FROM issue WHERE ioc_name = ?", (name,))
-            conn.executemany(
-                f"INSERT INTO issue (ioc_name, {self._ISSUE_COLUMNS})"
-                f" VALUES (?{', ?' * len(IssueEntry.model_fields)})",
-                [
-                    (name, *(d[f] for f in IssueEntry.model_fields))
-                    for d in (e.model_dump(mode="json") for e in entries)
-                ],
-            )
-            self._enforce_limits(conn, name)
+            ioc_id = conn.execute(
+                "INSERT INTO ioc (name, created_at) VALUES (?, ?)",
+                (name, None if time is None else time.isoformat()),
+            ).lastrowid
+            if entry is not None:
+                self._insert_event(conn, ioc_id, entry)
+            return ioc_id
 
-    def _enforce_limits(self, conn, name):
-        """Run inside the transaction of a write."""
-        for source, limit in (
-            (IssueSource.REPAIR, settings.MAX_REPAIR_RECORDS),
-            (IssueSource.OPERATION, settings.MAX_OPERATION_RECORDS),
-        ):
-            conn.execute(
-                "DELETE FROM issue WHERE ioc_name = ? AND source = ? AND id NOT IN"
-                " (SELECT id FROM issue WHERE ioc_name = ? AND source = ?"
-                " ORDER BY id DESC LIMIT ?)",
-                (name, source.value, name, source.value, limit),
+    def rename_ioc(self, name, new_name, *, issue=None):
+        entry = None if issue is None else self._event_entry(issue)
+        if entry is not None and entry.code is not IssueCode.RENAME:
+            raise ValueError("rename_ioc() requires a RENAME issue")
+        with self._txn(True) as conn:
+            ioc_id = self._select_id_by_name(conn, name)
+            self._update_record(conn, ioc_id, name=new_name)
+            if entry is not None:
+                self._insert_event(conn, ioc_id, entry)
+
+    def delete_ioc(self, name):
+        with self._txn(True) as conn:
+            ioc_id = self._select_id_by_name(conn, name)
+            conn.execute("DELETE FROM ioc WHERE id = ?", (ioc_id,))
+
+    def append_issue(self, name, issue):
+        entry = self._event_entry(issue)
+        with self._txn(True) as conn:
+            self._insert_event(conn, self._select_id_by_name(conn, name), entry)
+
+    def _prepare_check(self, name, issues, checked_at, status, status_message):
+        time = self._TIME_ADAPTER.validate_python(checked_at)
+        status = self._STATUS_ADAPTER.validate_python(status)
+        status_message = self._text(status_message)
+        entries = self.prepare_issues(issues)
+        if any(i.source is not IssueSource.CHECK for i in entries):
+            raise ValueError("replace_check_result() accepts only CHECK messages")
+        entries = [i.model_copy(update={"time": time}) for i in entries]
+        entries = sort_by_priority(entries)[: self._limit(IssueSource.CHECK)]
+        return name, entries, time, status, status_message
+
+    def replace_check_result(self, name, issues, checked_at, *, status, status_message):
+        """Replace the latest check; IOC supplies status and its explanation."""
+        report = self._prepare_check(name, issues, checked_at, status, status_message)
+        with self._txn(True) as conn:
+            self._replace_check(conn, *report)
+
+    def replace_check_results(self, reports, *, batch_size=100):
+        """Persist {name: (issues, checked_at, status, status_message)} in batches.
+
+        Validate before locking. Return {name: None or exception}, isolating each
+        IOC with a savepoint. A failure to begin/commit a batch is raised, so no
+        rolled-back batch can be reported as successful. Filesystem scans belong
+        to the caller and must finish before this method is called.
+        """
+        if type(batch_size) is not int or batch_size <= 0:
+            raise ValueError("batch_size must be a positive integer")
+        results, prepared = {}, []
+        for name, report in reports.items():
+            try:
+                prepared.append(self._prepare_check(name, *report))
+            except Exception as e:
+                results[name] = e
+        for offset in range(0, len(prepared), batch_size):
+            with self.transaction():
+                for report in prepared[offset : offset + batch_size]:
+                    name = report[0]
+                    try:
+                        with self._txn(True) as conn:
+                            self._replace_check(conn, *report)
+                    except Exception as e:
+                        results[name] = e
+                    else:
+                        results[name] = None
+        return results
+
+    def _replace_check(self, conn, name, entries, time, status, status_message):
+        ioc_id = self._select_id_by_name(conn, name)
+        self._update_record(
+            conn,
+            ioc_id,
+            status=status.value,
+            status_message=status_message,
+            checked_at=time.isoformat(),
+        )
+        self._delete_issues(conn, ioc_id, IssueSource.CHECK)
+        self._insert_entries(conn, ioc_id, entries)
+
+    def _success_payload(self, code, commit_id, time, message):
+        commit_id = self._COMMIT_ADAPTER.validate_python(commit_id)
+        if not commit_id.strip():
+            raise ValueError("commit_id cannot be empty")
+        time = self._TIME_ADAPTER.validate_python(time)
+        entry = self._event_entry(
+            IssueEntry(
+                source=IssueSource.OPERATION,
+                level=IssueLevel.INFO,
+                code=code,
+                message=message,
+                time=time,
             )
-        rows = conn.execute(
-            f"SELECT id, {self._ISSUE_COLUMNS} FROM issue"
-            " WHERE ioc_name = ? AND source = ? ORDER BY id",
-            (name, IssueSource.CHECK.value),
-        ).fetchall()
-        if len(rows) > settings.MAX_CHECK_ISSUES:
-            entries, row_ids = [], {}
-            for row in rows:
-                entry = IssueEntry(**dict(zip(IssueEntry.model_fields, row[1:])))
-                entries.append(entry)
-                row_ids[id(entry)] = row[0]
-            best = sort_by_priority(entries)[: settings.MAX_CHECK_ISSUES]
-            keep = {row_ids[id(e)] for e in best}
-            conn.executemany(
-                "DELETE FROM issue WHERE id = ?",
-                [(i,) for i in row_ids.values() if i not in keep],
+        )
+        return commit_id, time, entry
+
+    def record_build_success(
+        self, name, commit_id, time, message="build succeeded", *, status_message
+    ):
+        commit_id, time, entry = self._success_payload(
+            IssueCode.BUILD, commit_id, time, message
+        )
+        status_message = self._text(status_message)
+        with self._txn(True) as conn:
+            ioc_id = self._select_id_by_name(conn, name)
+            self._update_record(
+                conn,
+                ioc_id,
+                built_commit_id=commit_id,
+                built_at=time.isoformat(),
+                status=IocStatus.NORMAL.value,
+                status_message=status_message,
             )
+            self._delete_issues(conn, ioc_id, IssueSource.CHECK, IssueSource.REPAIR)
+            self._insert_event(conn, ioc_id, entry)
+
+    def record_export_success(self, name, commit_id, time, message="export succeeded"):
+        commit_id, time, entry = self._success_payload(
+            IssueCode.EXPORT, commit_id, time, message
+        )
+        with self._txn(True) as conn:
+            ioc_id = self._select_id_by_name(conn, name)
+            self._update_record(
+                conn, ioc_id, exported_commit_id=commit_id, exported_at=time.isoformat()
+            )
+            self._insert_event(conn, ioc_id, entry)
+
+    @staticmethod
+    def _text(value):
+        return (
+            IocStateManager._COMMIT_ADAPTER.validate_python(value)
+            .encode("utf-8", "backslashreplace")
+            .decode("utf-8")
+        )
+
+    def _update_record(self, conn, ioc_id, **fields):
+        if not fields or fields.keys() - self._MUTABLE_FIELDS:
+            raise ValueError("invalid IOC update fields")
+        assignments = ", ".join(f"{field} = ?" for field in fields)
+        conn.execute(
+            f"UPDATE ioc SET {assignments} WHERE id = ?", (*fields.values(), ioc_id)
+        )
+
+    @staticmethod
+    def _delete_issues(conn, ioc_id, *sources):
+        placeholders = ", ".join("?" for _ in sources)
+        conn.execute(
+            f"DELETE FROM issue WHERE ioc_id = ? AND source IN ({placeholders})",
+            (ioc_id, *(source.value for source in sources)),
+        )
+
+    def _insert_entries(self, conn, ioc_id, entries):
+        conn.executemany(
+            f"INSERT INTO issue (ioc_id, {self._ISSUE_COLUMNS})"
+            f" VALUES (?{', ?' * len(IssueEntry.model_fields)})",
+            [
+                (ioc_id, *(data[field] for field in IssueEntry.model_fields))
+                for data in (entry.model_dump(mode="json") for entry in entries)
+            ],
+        )
+
+    def _insert_event(self, conn, ioc_id, entry):
+        limit = self._limit(entry.source)
+        self._insert_entries(conn, ioc_id, [entry])
+        conn.execute(
+            "DELETE FROM issue WHERE ioc_id = ? AND source = ? AND id NOT IN"
+            " (SELECT id FROM issue WHERE ioc_id = ? AND source = ? ORDER BY id DESC LIMIT ?)",
+            (ioc_id, entry.source.value, ioc_id, entry.source.value, limit),
+        )
+
+    @staticmethod
+    def _limit(source):
+        setting = {
+            IssueSource.CHECK: "MAX_CHECK_ISSUES",
+            IssueSource.REPAIR: "MAX_REPAIR_ISSUES",
+            IssueSource.OPERATION: "MAX_OPERATION_ISSUES",
+        }[source]
+        value = getattr(settings, setting)
+        if type(value) is not int or value < 0:
+            raise ValueError(f"{setting} must be a non-negative integer")
+        return value
 
 
 # The IocStateManager shared by everything in this process. It is connected the first

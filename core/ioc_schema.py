@@ -1,4 +1,4 @@
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from enum import Enum
 
 
@@ -84,24 +84,17 @@ class IssueLevel(str, Enum):
 
 
 class IssueSource(str, Enum):
-    # the state of the IOC as the self-check sees it now: what is wrong. Every scan
-    # works all of it out again and replaces what was there, so a problem that is
-    # gone is gone from the list, and it says nothing about what happened in between
     CHECK = "check"
-    # what the system repaired by itself, without being asked (a record that was
-    # lost and made again, ...). A record of something that happened, it stays
     REPAIR = "repair"
-    # the result of an operation the user did (a build, an export, ...). Stays too
     OPERATION = "operation"
 
 
 class IssueCode(str, Enum):
-    """What kind of problem (source CHECK), what was repaired (source REPAIR) or which
-    operation (source OPERATION) an issue is about. The code is what identifies an
-    issue, not its message, which is for people to read and may be reworded."""
+    """问题或动作类型；成功、失败通过 IssueLevel 表达。"""
 
     # source CHECK
     DIR_MISSING = "dir_missing"  # the record is there, the directory is gone
+    STRUCTURE_INVALID = "structure_invalid"
     CONFIG_MISSING = "config_missing"
     CONFIG_UNREADABLE = "config_unreadable"
     CONFIG_INVALID = "config_invalid"  # target: the field
@@ -110,40 +103,51 @@ class IssueCode(str, Enum):
     FILE_CHANGED = "file_changed"  # target: the file
     # source REPAIR
     RECORD_RESET = "record_reset"  # the directory was there, the record was lost
+    CONFIG_NAME_REPAIR = "config_name_repair"
+    STRUCTURE_REPAIR = "structure_repair"
     # source OPERATION
     CREATE = "create"
     BUILD = "build"
     EXPORT = "export"
+    COPY = "copy"
+    RENAME = "rename"
+    DELETE = "delete"
+    CONFIG_UPDATE = "config_update"
+    SRC_ADD = "src_add"
+    SRC_DELETE = "src_delete"
+    RESTORE = "restore"
 
 
 # the codes of the other two sources; every code that is not one of them is a CHECK code
-REPAIR_CODES = (IssueCode.RECORD_RESET,)
-OPERATION_CODES = (IssueCode.CREATE, IssueCode.BUILD, IssueCode.EXPORT)
+REPAIR_CODES = (
+    IssueCode.RECORD_RESET,
+    IssueCode.CONFIG_NAME_REPAIR,
+    IssueCode.STRUCTURE_REPAIR,
+)
+OPERATION_CODES = (
+    IssueCode.CREATE,
+    IssueCode.BUILD,
+    IssueCode.EXPORT,
+    IssueCode.COPY,
+    IssueCode.RENAME,
+    IssueCode.DELETE,
+    IssueCode.CONFIG_UPDATE,
+    IssueCode.SRC_ADD,
+    IssueCode.SRC_DELETE,
+    IssueCode.RESTORE,
+)
 
 
 class IssueEntry(BaseModel):
-    """One issue of an IOC.
-      source   which of the three kinds it is
-      level    CHECK: how serious the problem is. REPAIR and OPERATION: how it went,
-               INFO it worked, WARNING it worked but with a loss or with problems,
-               ERROR it failed
-      code     what the problem is, what was repaired or which operation (a code
-               belongs to one source)
-      target   what it is about, "" for the IOC as a whole: a file ("src/a.db"), a
-               field of the config ("build.db_load.0.file"), what the operation made
-      message  for people to read
-      prompt   a hint to the user on what to do about it, "" when there is none
-      time     CHECK: when the problem was first seen (a scan keeps it as long as
-               the problem stays). REPAIR and OPERATION: when it was done
-    A CHECK issue is told from the others of its scan by (code, target)."""
+    model_config = ConfigDict(extra="forbid")
 
     source: IssueSource
     level: IssueLevel
     code: IssueCode
-    target: str
+    target: str = ""
     message: str
-    prompt: str
-    time: str
+    prompt: str = ""
+    time: AwareDatetime
 
     @model_validator(mode="after")
     def _code_belongs_to_source(self):
@@ -171,10 +175,38 @@ def sort_by_priority(issues):
     return sorted(newest_first, key=lambda i: _LEVEL_RANK[i.level])
 
 
+class IocStatus(str, Enum):
+    UNKNOWN = "unknown"
+    NORMAL = "normal"
+    WARNING = "warning"
+    ERROR = "error"
+
+
 class IocStateSchema(BaseModel):
-    state: str
-    snapshot: str
-    issues: list[IssueEntry]
+    model_config = ConfigDict(extra="forbid")
+
+    id: int = Field(gt=0)
+    name: str = Field(pattern=r"^[a-zA-Z][a-zA-Z0-9]{1,62}$")
+    created_at: AwareDatetime | None = None
+    status: IocStatus = IocStatus.UNKNOWN
+    status_message: str = "尚未检查"
+    checked_at: AwareDatetime | None = None
+    built_commit_id: str | None = None
+    built_at: AwareDatetime | None = None
+    exported_commit_id: str | None = None
+    exported_at: AwareDatetime | None = None
+    issues: list[IssueEntry] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _version_and_time_are_paired(self):
+        for prefix in ("built", "exported"):
+            commit = getattr(self, f"{prefix}_commit_id")
+            time = getattr(self, f"{prefix}_at")
+            if (commit is None) != (time is None):
+                raise ValueError(f"{prefix}_commit_id and {prefix}_at must be paired")
+            if commit is not None and not commit.strip():
+                raise ValueError(f"{prefix}_commit_id cannot be empty")
+        return self
 
 
 def _construct_basic(name, description=""):
@@ -297,9 +329,5 @@ def new_config(name, type=None):
         )
 
 
-def new_state():
-    return IocStateSchema(
-        state="",
-        snapshot="",
-        issues=[],
-    )
+def new_state(name, ioc_id, created_at=None):
+    return IocStateSchema(id=ioc_id, name=name, created_at=created_at)

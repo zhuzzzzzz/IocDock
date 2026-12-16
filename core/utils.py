@@ -8,7 +8,7 @@ def get_dir_name(path):
 
 
 def get_now_str():
-    return datetime.now().strftime("%Y/%m/%d %H:%M:%S")
+    return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def get_yaml_tool():
