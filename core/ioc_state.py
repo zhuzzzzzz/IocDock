@@ -1,7 +1,9 @@
 import os
 import sqlite3
+import sys
 import threading
 from contextlib import contextmanager
+from pathlib import Path
 
 from pydantic import AwareDatetime, TypeAdapter
 
@@ -15,30 +17,47 @@ from core.ioc_schema import (
 
 
 class IocStateManager:
-    """Persist IOC state without filesystem inspection or automatic registration.
-
-    Construction is inert; connect() requires an existing, compatible database.
-    A connection is reused and protected by an RLock. Create a new manager after
-    fork; SQLite lock contention exceeding timeout is reported as TimeoutError.
-    """
 
     SCHEMA_VERSION = SCHEMA_VERSION
     SCHEMA_SQL = SCHEMA_SQL
+    _IOC_FIELDS = tuple(
+        field for field in IocStateSchema.model_fields if field != "issues"
+    )
+    _ISSUE_COLUMNS = ", ".join(IssueEntry.model_fields)
+    _TIME_ADAPTER = TypeAdapter(AwareDatetime)
+    _IOC_WRITABLE_FIELDS = set(_IOC_FIELDS) - {"id"}
 
     @classmethod
-    def initialize(cls, db_path=None):
+    def initialize(cls, db_path=None) -> None:
         path = os.path.abspath(db_path or settings.DEFAULT_DB_PATH)
-        if os.path.exists(path):
-            raise FileExistsError(path)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        conn = sqlite3.connect(path, isolation_level=None)
+        with open(path, "xb"):
+            pass
+        conn = None
         try:
+            conn = sqlite3.connect(path, isolation_level=None)
             conn.executescript(cls.SCHEMA_SQL)
         except BaseException:
-            conn.close()
-            os.remove(path)
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error as e:
+                    print(
+                        f"failed to close the state database {path}: {e}",
+                        file=sys.stderr,
+                    )
+            try:
+                os.remove(path)
+            except OSError as e:
+                print(
+                    f"failed to remove the incomplete state database {path}: {e}",
+                    file=sys.stderr,
+                )
             raise
-        conn.close()
+        else:
+            conn.close()
+
+    # --- 连接管理 ---
 
     def __init__(self, db_path=None, timeout=10):
         self.db_path = os.path.abspath(db_path or settings.DEFAULT_DB_PATH)
@@ -49,19 +68,38 @@ class IocStateManager:
         self._conn = None
         self._ident = None
 
-    def connect(self):
+    def connect(self) -> None:
         with self._lock:
             if self._conn is None:
+                if self._in_tx:
+                    raise RuntimeError("cannot reconnect during a transaction")
                 self._conn, self._ident = self._open()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._in_tx:
+                raise RuntimeError(
+                    "cannot close the state database during a transaction"
+                )
+            try:
+                if self._conn is not None:
+                    self._conn.close()
+            finally:
+                self._conn = self._ident = None
 
     def _open(self):
         path = self.db_path
         st = os.stat(path)  # a missing database raises FileNotFoundError
-        conn = sqlite3.connect(
-            path, timeout=self.timeout, isolation_level=None, check_same_thread=False
-        )
-        conn.row_factory = sqlite3.Row
+        conn = None
         try:
+            conn = sqlite3.connect(
+                f"{Path(path).as_uri()}?mode=rw",
+                uri=True,
+                timeout=self.timeout,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+            conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute("PRAGMA synchronous = FULL")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -74,14 +112,9 @@ class IocStateManager:
             if result != "ok":
                 raise sqlite3.DatabaseError(f"integrity check failed: {result}")
             self._validate_schema(conn)
-        except sqlite3.DatabaseError as e:
-            conn.close()
-            translated = self._translate_error(e)
-            if translated is not e:
-                raise translated from e
-            raise sqlite3.DatabaseError(f"{path}: {e}") from e
         except BaseException:
-            conn.close()
+            if conn is not None:
+                self._close_connection(conn)
             raise
         return conn, (st.st_dev, st.st_ino)
 
@@ -91,30 +124,22 @@ class IocStateManager:
         st = os.stat(self.db_path)
         if (st.st_dev, st.st_ino) != self._ident:
             conn, ident = self._open()
-            self._conn.close()
+            try:
+                self.close()
+            except BaseException:
+                self._close_connection(conn)
+                raise
             self._conn, self._ident = conn, ident
 
-    def close(self):
-        with self._lock:
-            if self._conn is not None:
-                self._conn.close()
-                self._conn = None
-
-    @staticmethod
-    def _is_database_busy(error):
-        code = getattr(error, "sqlite_errorcode", None)
-        if code is not None:
-            return code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
-        return isinstance(error, sqlite3.OperationalError) and any(
-            word in str(error).lower() for word in ("locked", "busy")
-        )
-
-    def _translate_error(self, error):
-        if self._is_database_busy(error):
-            return TimeoutError(
-                f"state database is busy for more than {self.timeout}s: {self.db_path}"
+    def _close_connection(self, conn):
+        """Close during cleanup without hiding the original error."""
+        try:
+            conn.close()
+        except sqlite3.Error as e:
+            print(
+                f"failed to close the state database {self.db_path}: {e}",
+                file=sys.stderr,
             )
-        return error
 
     def _validate_schema(self, conn):
         required = {
@@ -144,6 +169,22 @@ class IocStateManager:
                 "issue.ioc_id must reference ioc.id with ON DELETE CASCADE"
             )
 
+    # --- 事务管理 ---
+
+    @contextmanager
+    def transaction(self, write=True):
+        """组合多个操作；写事务不能嵌套，write=False 可加入已有事务读取同一快照。"""
+        with self._lock:
+            outer = self._in_tx
+            if outer and write:
+                raise RuntimeError("a transaction cannot be nested in another one")
+            with self._txn(write):
+                self._in_tx = True
+                try:
+                    yield self
+                finally:
+                    self._in_tx = outer
+
     @contextmanager
     def _txn(self, write):
         """Reads join an outer transaction; writes retain independent rollback."""
@@ -151,6 +192,8 @@ class IocStateManager:
             conn = self._conn
             point = None
             if self._in_tx:
+                if conn is None or not conn.in_transaction:
+                    raise RuntimeError("state database transaction is no longer active")
                 if not write:
                     yield conn
                     return
@@ -168,58 +211,128 @@ class IocStateManager:
                 )
                 started = True
                 yield conn
+                if conn is not self._conn or not conn.in_transaction:
+                    raise RuntimeError("state database transaction is no longer active")
                 conn.execute(f"RELEASE SAVEPOINT {point}" if point else "COMMIT")
-            except BaseException as e:
-                if started:
+            except BaseException:
+                if started and conn is self._conn and conn.in_transaction:
                     try:
                         conn.execute(
                             f"ROLLBACK TO SAVEPOINT {point}" if point else "ROLLBACK"
                         )
                         if point:
                             conn.execute(f"RELEASE SAVEPOINT {point}")
-                    except sqlite3.Error:
-                        pass  # Cleanup must not hide the operation's original error.
-                translated = self._translate_error(e)
-                if translated is not e:
-                    raise translated from e
+                    except sqlite3.Error as cleanup_error:
+                        print(
+                            f"failed to roll back the state database {self.db_path}: {cleanup_error}",
+                            file=sys.stderr,
+                        )
+                        self._conn = self._ident = None
+                        self._close_connection(conn)
                 raise
 
-    @contextmanager
-    def transaction(self):
-        """Commit several operations together. Public transactions cannot nest."""
-        with self._lock:
-            if self._in_tx:
-                raise RuntimeError("a transaction cannot be nested in another one")
-            with self._txn(True):
-                self._in_tx = True
-                try:
-                    yield self
-                finally:
-                    self._in_tx = False
+    # --- 读写操作 ---
 
-    _IOC_COLUMNS = ", ".join(
-        field for field in IocStateSchema.model_fields if field != "issues"
-    )
-    _ISSUE_COLUMNS = ", ".join(IssueEntry.model_fields)
-    _TIME_ADAPTER = TypeAdapter(AwareDatetime)
-    _MUTABLE_FIELDS = {
-        "name",
-        "status",
-        "status_message",
-        "checked_at",
-        "built_commit_id",
-        "built_at",
-        "exported_commit_id",
-        "exported_at",
-    }
+    def read_ioc(self, name=None, fields=None):
+        """仅查询 ioc 表；name=None 查询全部，指定名称不存在时返回 None。
 
-    def _select_by_name(self, conn, name):
-        row = conn.execute(
-            f"SELECT {self._IOC_COLUMNS} FROM ioc WHERE name = ?", (name,)
-        ).fetchone()
-        if row is None:
-            raise KeyError(name)
-        return row
+        fields 可指定单个字段或字段列表，返回字段字典；未指定时返回状态模型。
+        """
+        columns = self._IOC_FIELDS if fields is None else (
+            (fields,) if isinstance(fields, str) else tuple(fields)
+        )
+        if not columns or set(columns) - set(self._IOC_FIELDS):
+            raise ValueError("invalid IOC query fields")
+        with self._txn(False) as conn:
+            sql = f"SELECT {', '.join(columns)} FROM ioc"
+            params = () if name is None else (name,)
+            if name is not None:
+                sql += " WHERE name = ?"
+            rows = conn.execute(sql + " ORDER BY name COLLATE NOCASE", params).fetchall()
+            records = [
+                self._decode_record(row) if fields is None else dict(row) for row in rows
+            ]
+            return records if name is None else (records[0] if records else None)
+
+    def delete_ioc(self, name):
+        """按名称删除 IOC 记录，关联日志由外键级联删除；不存在时抛出 KeyError。"""
+        with self._txn(True) as conn:
+            if conn.execute("DELETE FROM ioc WHERE name = ?", (name,)).rowcount == 0:
+                raise KeyError(name)
+
+    def create_ioc(self, name, **fields):
+        """新增 IOC 及指定字段，返回记录 ID；同名记录由 SQLite 报错。"""
+        values = self._normalize_ioc_fields({"name": name, **fields})
+        with self._txn(True) as conn:
+            return conn.execute(
+                f"INSERT INTO ioc ({', '.join(values)})"
+                f" VALUES ({', '.join('?' for _ in values)})",
+                tuple(values.values()),
+            ).lastrowid
+
+    def update_ioc(self, ioc_name, **fields):
+        """按名称修改指定字段，可修改 name；不存在时抛出 KeyError。"""
+        values = self._normalize_ioc_fields(fields)
+        if not values:
+            raise ValueError("no IOC fields to update")
+        with self._txn(True) as conn:
+            cursor = conn.execute(
+                f"UPDATE ioc SET {', '.join(f'{field} = ?' for field in values)}"
+                " WHERE name = ?",
+                (*values.values(), ioc_name),
+            )
+            if cursor.rowcount == 0:
+                raise KeyError(ioc_name)
+
+    def read_issues(self, name, source=None):
+        """按 IOC 名称和 source 查询日志，source=None 查询该 IOC 的全部日志。"""
+        source = None if source is None else IssueSource(source).value
+        with self._txn(False) as conn:
+            ioc_id = self._select_id_by_name(conn, name)
+            sql = f"SELECT {self._ISSUE_COLUMNS} FROM issue WHERE ioc_id = ?"
+            params = [ioc_id]
+            if source is not None:
+                sql += " AND source = ?"
+                params.append(source)
+            return [
+                self._decode_issue(row)
+                for row in conn.execute(sql + " ORDER BY id", params).fetchall()
+            ]
+
+    def delete_issues(self, name, source):
+        """按 IOC 名称和 source 删除日志，返回删除条数。"""
+        source = IssueSource(source).value
+        with self._txn(True) as conn:
+            ioc_id = self._select_id_by_name(conn, name)
+            return conn.execute(
+                "DELETE FROM issue WHERE ioc_id = ? AND source = ?", (ioc_id, source)
+            ).rowcount
+
+    def add_issues(self, name, source, issues):
+        """按 IOC 名称和 source 批量追加日志，条目必须属于指定 source，返回新增条数。"""
+        source = IssueSource(source)
+        entries = self._prepare_issues(issues)
+        if any(entry.source != source for entry in entries):
+            raise ValueError("issue source does not match the requested source")
+        with self._txn(True) as conn:
+            ioc_id = self._select_id_by_name(conn, name)
+            conn.executemany(
+                f"INSERT INTO issue (ioc_id, {self._ISSUE_COLUMNS})"
+                f" VALUES (?{', ?' * len(IssueEntry.model_fields)})",
+                [(ioc_id, *entry.model_dump(mode="json").values()) for entry in entries],
+            )
+        return len(entries)
+
+    def _normalize_ioc_fields(self, fields):
+        if fields.keys() - self._IOC_WRITABLE_FIELDS:
+            raise ValueError("invalid IOC write fields")
+        return {
+            field: (
+                self._TIME_ADAPTER.validate_python(value).isoformat()
+                if field.endswith("_at") and value is not None else value
+            )
+            for field, value in fields.items()
+        }
 
     def _select_id_by_name(self, conn, name):
         row = conn.execute("SELECT id FROM ioc WHERE name = ?", (name,)).fetchone()
@@ -243,113 +356,23 @@ class IocStateManager:
         except ValueError as e:
             raise sqlite3.DatabaseError(f"invalid issue in {self.db_path}: {e}") from e
 
-    def _read_state(self, conn, row):
-        record = self._decode_record(row)
-        issues = conn.execute(
-            f"SELECT {self._ISSUE_COLUMNS} FROM issue WHERE ioc_id = ? ORDER BY id",
-            (record.id,),
-        ).fetchall()
-        return record.model_copy(
-            update={"issues": [self._decode_issue(i) for i in issues]}
-        )
-
-    def read_ioc(self, name):
-        """只读取项目概要与三类消息；不存在时抛出 KeyError。"""
-        with self._txn(False) as conn:
-            return self._read_state(conn, self._select_by_name(conn, name))
-
-    def read_issues(self, name, source=None):
-        """读取指定类别；source=None 时读取三类消息。"""
-        source = None if source is None else IssueSource(source)
-        with self._txn(False) as conn:
-            ioc_id = self._select_id_by_name(conn, name)
-            sql = f"SELECT {self._ISSUE_COLUMNS} FROM issue WHERE ioc_id = ?"
-            params = [ioc_id]
-            if source is not None:
-                sql += " AND source = ?"
-                params.append(source.value)
-            rows = conn.execute(sql + " ORDER BY id", params).fetchall()
-            return [self._decode_issue(i) for i in rows]
-
-    def list_iocs(self):
-        with self._txn(False) as conn:
-            rows = conn.execute(
-                f"SELECT {self._IOC_COLUMNS} FROM ioc ORDER BY name COLLATE NOCASE"
-            ).fetchall()
-            return [self._decode_record(row) for row in rows]
-
-    def exists(self, name):
-        with self._txn(False) as conn:
-            return (
-                conn.execute("SELECT 1 FROM ioc WHERE name = ?", (name,)).fetchone()
-                is not None
-            )
-
     @staticmethod
-    def prepare_issues(issues):
-        """校验消息；保留重复记录，转义 SQLite 无法编码的孤立代理字符。"""
-        entries = []
-        for issue in issues:
-            entry = IssueEntry.model_validate(issue)
-            entries.append(
-                entry.model_copy(
-                    update={
-                        field: getattr(entry, field)
-                        .encode("utf-8", "backslashreplace")
-                        .decode("utf-8")
-                        for field in ("target", "message", "prompt")
-                    }
-                )
+    def _prepare_issues(issues):
+        """校验日志并转义 SQLite 无法编码的孤立代理字符，保留重复条目。"""
+        return [
+            entry.model_copy(
+                update={
+                    field: getattr(entry, field)
+                    .encode("utf-8", "backslashreplace")
+                    .decode("utf-8")
+                    for field in ("target", "message", "prompt")
+                }
             )
-        return entries
+            for entry in (IssueEntry.model_validate(issue) for issue in issues)
+        ]
 
-    def create_ioc(self, name, *, created_at=None):
-        """Write registration only and return its ID; IOC decides when to register."""
-        time = (
-            None
-            if created_at is None
-            else self._TIME_ADAPTER.validate_python(created_at)
-        )
-        with self._txn(True) as conn:
-            ioc_id = conn.execute(
-                "INSERT INTO ioc (name, created_at) VALUES (?, ?)",
-                (name, None if time is None else time.isoformat()),
-            ).lastrowid
-            return ioc_id
 
-    def rename_ioc(self, name, new_name):
-        with self._txn(True) as conn:
-            ioc_id = self._select_id_by_name(conn, name)
-            self._update_record(conn, ioc_id, name=new_name)
-
-    def delete_ioc(self, name):
-        with self._txn(True) as conn:
-            ioc_id = self._select_id_by_name(conn, name)
-            conn.execute("DELETE FROM ioc WHERE id = ?", (ioc_id,))
-
-    def append_issue(self, name, issue):
-        entry = self.prepare_issues([issue])[0]
-        with self._txn(True) as conn:
-            self._insert_entries(conn, self._select_id_by_name(conn, name), [entry])
-
-    def _update_record(self, conn, ioc_id, **fields):
-        if not fields or fields.keys() - self._MUTABLE_FIELDS:
-            raise ValueError("invalid IOC update fields")
-        assignments = ", ".join(f"{field} = ?" for field in fields)
-        conn.execute(
-            f"UPDATE ioc SET {assignments} WHERE id = ?", (*fields.values(), ioc_id)
-        )
-
-    def _insert_entries(self, conn, ioc_id, entries):
-        conn.executemany(
-            f"INSERT INTO issue (ioc_id, {self._ISSUE_COLUMNS})"
-            f" VALUES (?{', ?' * len(IssueEntry.model_fields)})",
-            [
-                (ioc_id, *(data[field] for field in IssueEntry.model_fields))
-                for data in (entry.model_dump(mode="json") for entry in entries)
-            ],
-        )
-
+# --- 连接管理：进程共享实例 ---
 
 # The IocStateManager shared by everything in this process. It is connected the first
 # time get_state_manager() is called, not when this module is imported, so importing
@@ -358,6 +381,20 @@ class IocStateManager:
 _shared = None
 _shared_pid = None
 _shared_lock = threading.Lock()
+_inherited_managers = []
+
+
+def _after_fork():
+    global _shared, _shared_pid, _shared_lock
+    # Keep inherited SQLite connections dormant instead of closing them in the child.
+    if _shared is not None:
+        _inherited_managers.append(_shared)
+    _shared = _shared_pid = None
+    _shared_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork)
 
 
 def get_state_manager():
@@ -369,4 +406,6 @@ def get_state_manager():
             manager = IocStateManager()
             manager.connect()
             _shared, _shared_pid = manager, os.getpid()
-        return _shared
+        manager = _shared
+    manager.connect()
+    return manager

@@ -101,7 +101,7 @@ class IOC:
         "dir_lost"     database record exists, but the directory is gone
         "record_lost"  directory exists, but no record in the database"""
         check_ioc_name(name)
-        registered = get_state_manager().exists(name)
+        registered = get_state_manager().read_ioc(name, fields="id") is not None
         has_dir = os.path.isdir(cls._ioc_dir(name))
         if registered:
             return "intact" if has_dir else "dir_lost"
@@ -113,14 +113,14 @@ class IOC:
     def refresh_all(cls):
         """Inspect IOC projects and register missing records."""
         manager = get_state_manager()
-        registered = {record.name for record in manager.list_iocs()}
+        registered = {record["name"] for record in manager.read_ioc(fields="name")}
         names = sorted(set(cls.list_all_iocs()) | registered)
         results = {}
         for name in names:
             try:
                 ioc = cls(name)
                 ioc._collect_check_issues()
-                if not manager.exists(name):
+                if manager.read_ioc(name, fields="id") is None:
                     ioc._register_missing_record()
                 results[name] = None
             except Exception as e:
@@ -132,15 +132,23 @@ class IOC:
         check_ioc_name(self.name)
         self._collect_check_issues()
         with self.state_manager.transaction():
-            if not self.state_manager.exists(self.name):
+            if self.state_manager.read_ioc(self.name, fields="id") is None:
                 self._register_missing_record()
-        self.state_data = self.state_manager.read_ioc(self.name)
+        self.state_data = self._read_state()
         return self.state_data
 
     def _register_missing_record(self):
         if not os.path.isdir(self.dir_path):
             raise IocNotFoundError(self.name)
         self.state_manager.create_ioc(self.name)
+
+    def _read_state(self):
+        manager = self.state_manager
+        with manager.transaction(write=False):
+            record = manager.read_ioc(self.name)
+            if record is None:
+                raise KeyError(self.name)
+            return record.model_copy(update={"issues": manager.read_issues(self.name)})
 
     def _collect_check_issues(self):
         check_ioc_name(self.name)
@@ -184,11 +192,11 @@ class IOC:
         return status, message if len(message) <= 200 else message[:197] + "..."
 
     def record_operation(self, level, code, message, target=""):
-        self.state_manager.append_issue(self.name, IssueEntry(
+        self.state_manager.add_issues(self.name, IssueSource.OPERATION, [IssueEntry(
             source=IssueSource.OPERATION, level=level, code=code,
             target=target, message=message, time=get_now_str(),
-        ))
-        self.state_data = self.state_manager.read_ioc(self.name)
+        )])
+        self.state_data = self._read_state()
 
     def _check_config(self):
         try:
@@ -305,7 +313,7 @@ class IOC:
                     if not repository.is_initialized():
                         repository.init()
                         made.append(os.path.join(dir_path, ".git"))
-                    if not state_manager.exists(name):
+                    if state_manager.read_ioc(name, fields="id") is None:
                         state_manager.create_ioc(
                             name, created_at=get_now_str() if dir_path in made else None,
                         )
@@ -319,7 +327,7 @@ class IOC:
         except Exception as e:
             raise IocInitError(f"{name}: {e}") from e
         ioc = cls(name)
-        ioc.state_data = state_manager.read_ioc(name)
+        ioc.state_data = ioc._read_state()
         return ioc
 
     def delete(self, force=False, prune=False):
@@ -352,7 +360,7 @@ class IOC:
                 )
 
         with self.state_manager.transaction():
-            if self.state_manager.exists(self.name):
+            if self.state_manager.read_ioc(self.name, fields="id") is not None:
                 self.state_manager.delete_ioc(self.name)
             if prune:
                 shutil.rmtree(self.dir_path, ignore_errors=True)
@@ -384,25 +392,31 @@ class IOC:
                 other = self._find_case_conflict(new_name)
                 if other is not None and other != self.name:
                     raise IocExistsError(_CASE_CONFLICT_MESSAGE.format(name=new_name, other=other))
-                if manager.exists(new_name) and new_name.lower() != self.name.lower():
+                if (
+                    manager.read_ioc(new_name, fields="id") is not None
+                    and new_name.lower() != self.name.lower()
+                ):
                     raise IocExistsError(f"{new_name}: already registered")
                 if os.path.isdir(old_dir):
                     if os.path.exists(new_dir):
                         raise IocExistsError(f"{new_name}: directory already exists")
-                    if not manager.exists(self.name):
+                    if manager.read_ioc(self.name, fields="id") is None:
                         self._register_missing_record()
                     os.rename(old_dir, new_dir)
                     moved = True
-                elif not (force and os.path.isdir(new_dir) and manager.exists(self.name)):
+                elif not (
+                    force and os.path.isdir(new_dir)
+                    and manager.read_ioc(self.name, fields="id") is not None
+                ):
                     raise IocNotFoundError(self.name)
-                manager.rename_ioc(self.name, new_name)
+                manager.update_ioc(self.name, name=new_name)
         except BaseException:
             if moved:
                 os.rename(new_dir, old_dir)
             raise
         self.name = new_name
         self._bind_paths()
-        self.state_data = manager.read_ioc(new_name)
+        self.state_data = self._read_state()
         return self
 
     @classmethod
