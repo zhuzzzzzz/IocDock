@@ -173,7 +173,7 @@ class IocStateManager:
 
     @contextmanager
     def transaction(self, write=True):
-        """组合多个操作；写事务不能嵌套，write=False 可加入已有事务读取同一快照。"""
+        """组合多个操作; 写事务不能嵌套, write=False 可加入已有事务读取同一快照."""
         with self._lock:
             outer = self._in_tx
             if outer and write:
@@ -233,16 +233,27 @@ class IocStateManager:
 
     # --- 读写操作 ---
 
-    def read_ioc(self, name=None, fields=None):
-        """仅查询 ioc 表；name=None 查询全部，指定名称不存在时返回 None。
+    def ioc_exists(self, name) -> bool:
+        """判断指定名称的 IOC 是否存在, 忽略名称大小写."""
+        with self._txn(False) as conn:
+            return conn.execute(
+                "SELECT 1 FROM ioc WHERE name = ?", (name,)
+            ).fetchone() is not None
 
-        fields 可指定单个字段或字段列表，返回字段字典；未指定时返回状态模型。
+    def read_ioc(self, name=None, fields=None):
+        """仅查询 ioc 表, name=None 查询全部, 指定名称不存在时返回 None.
+
+        fields 可指定单个字段或字段列表, 返回所选字段的数据字典; 未指定时读取 ioc 表全部字段, 返回 IocStateSchema 对象.
         """
         columns = self._IOC_FIELDS if fields is None else (
             (fields,) if isinstance(fields, str) else tuple(fields)
         )
-        if not columns or set(columns) - set(self._IOC_FIELDS):
-            raise ValueError("invalid IOC query fields")
+        if not columns:
+            raise ValueError("IOC query fields cannot be empty")
+        invalid_fields = set(columns) - set(self._IOC_FIELDS)
+        if invalid_fields:
+            invalid_names = ", ".join(sorted(map(repr, invalid_fields)))
+            raise ValueError(f"invalid IOC query fields: {invalid_names}")
         with self._txn(False) as conn:
             sql = f"SELECT {', '.join(columns)} FROM ioc"
             params = () if name is None else (name,)
@@ -250,18 +261,21 @@ class IocStateManager:
                 sql += " WHERE name = ?"
             rows = conn.execute(sql + " ORDER BY name COLLATE NOCASE", params).fetchall()
             records = [
-                self._decode_record(row) if fields is None else dict(row) for row in rows
+                IocStateSchema.model_validate(dict(row))
+                if fields is None
+                else dict(row)
+                for row in rows
             ]
             return records if name is None else (records[0] if records else None)
 
     def delete_ioc(self, name):
-        """按名称删除 IOC 记录，关联日志由外键级联删除；不存在时抛出 KeyError。"""
+        """按名称删除 IOC 记录, 关联日志由外键级联删除; 不存在时抛出 KeyError."""
         with self._txn(True) as conn:
             if conn.execute("DELETE FROM ioc WHERE name = ?", (name,)).rowcount == 0:
                 raise KeyError(name)
 
     def create_ioc(self, name, **fields):
-        """新增 IOC 及指定字段，返回记录 ID；同名记录由 SQLite 报错。"""
+        """新增 IOC 及指定字段, 返回记录 ID; 同名记录由 SQLite 报错."""
         values = self._normalize_ioc_fields({"name": name, **fields})
         with self._txn(True) as conn:
             return conn.execute(
@@ -271,7 +285,7 @@ class IocStateManager:
             ).lastrowid
 
     def update_ioc(self, ioc_name, **fields):
-        """按名称修改指定字段，可修改 name；不存在时抛出 KeyError。"""
+        """按名称修改指定字段, 可修改 name; 不存在时抛出 KeyError."""
         values = self._normalize_ioc_fields(fields)
         if not values:
             raise ValueError("no IOC fields to update")
@@ -285,7 +299,7 @@ class IocStateManager:
                 raise KeyError(ioc_name)
 
     def read_issues(self, name, source=None):
-        """按 IOC 名称和 source 查询日志，source=None 查询该 IOC 的全部日志。"""
+        """按 IOC 名称和 source 查询日志, source=None 查询该 IOC 的全部日志."""
         source = None if source is None else IssueSource(source).value
         with self._txn(False) as conn:
             ioc_id = self._select_id_by_name(conn, name)
@@ -295,12 +309,12 @@ class IocStateManager:
                 sql += " AND source = ?"
                 params.append(source)
             return [
-                self._decode_issue(row)
+                IssueEntry.model_validate(dict(row))
                 for row in conn.execute(sql + " ORDER BY id", params).fetchall()
             ]
 
     def delete_issues(self, name, source):
-        """按 IOC 名称和 source 删除日志，返回删除条数。"""
+        """按 IOC 名称和 source 删除日志, 返回删除条数."""
         source = IssueSource(source).value
         with self._txn(True) as conn:
             ioc_id = self._select_id_by_name(conn, name)
@@ -309,7 +323,7 @@ class IocStateManager:
             ).rowcount
 
     def add_issues(self, name, source, issues):
-        """按 IOC 名称和 source 批量追加日志，条目必须属于指定 source，返回新增条数。"""
+        """按 IOC 名称和 source 批量追加日志, 条目必须属于指定 source, 返回新增条数."""
         source = IssueSource(source)
         entries = self._prepare_issues(issues)
         if any(entry.source != source for entry in entries):
@@ -340,39 +354,23 @@ class IocStateManager:
             raise KeyError(name)
         return row["id"]
 
-    def _decode_record(self, row):
-        try:
-            return IocStateSchema.model_validate(dict(row))
-        except ValueError as e:
-            raise sqlite3.DatabaseError(
-                f"invalid IOC record in {self.db_path}: {e}"
-            ) from e
-
-    def _decode_issue(self, row):
-        try:
-            return IssueEntry.model_validate(
-                {field: row[field] for field in IssueEntry.model_fields}
-            )
-        except ValueError as e:
-            raise sqlite3.DatabaseError(f"invalid issue in {self.db_path}: {e}") from e
-
     @staticmethod
     def _prepare_issues(issues):
-        """校验日志并转义 SQLite 无法编码的孤立代理字符，保留重复条目。"""
+        """校验日志条目并转义 SQLite 无法编码的孤立代理字符."""
         return [
             entry.model_copy(
                 update={
                     field: getattr(entry, field)
                     .encode("utf-8", "backslashreplace")
                     .decode("utf-8")
-                    for field in ("target", "message", "prompt")
+                    for field in ("message", "prompt")
                 }
             )
             for entry in (IssueEntry.model_validate(issue) for issue in issues)
         ]
 
 
-# --- 连接管理：进程共享实例 ---
+# --- 连接管理: 进程共享实例 ---
 
 # The IocStateManager shared by everything in this process. It is connected the first
 # time get_state_manager() is called, not when this module is imported, so importing

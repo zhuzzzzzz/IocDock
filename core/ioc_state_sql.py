@@ -24,7 +24,6 @@ CREATE TABLE issue (
     source    TEXT NOT NULL CHECK (source IN ('check', 'repair', 'operation')),
     level     TEXT NOT NULL CHECK (level IN ('info', 'warning', 'error')),
     code      TEXT NOT NULL,
-    target    TEXT NOT NULL DEFAULT '',
     message   TEXT NOT NULL,
     prompt    TEXT NOT NULL DEFAULT '',
     time      TEXT NOT NULL

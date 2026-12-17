@@ -10,7 +10,7 @@ Exit code: 0 the database was created or already exists and passed validation,
 1 it could not be created or validated, 2 wrong arguments.
 
 core.ioc opens the database when it is imported and fails if it is missing, so
-this script imports only core.ioc_state."""
+this script imports only core.ioc_state_manager."""
 
 import os
 import sys
@@ -18,7 +18,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core import settings
-from core.ioc_state import IocStateManager
+from core.ioc_state_manager import IocStateManager
 
 
 def main(argv):

@@ -20,7 +20,7 @@ from core.ioc_schema import (
     IssueSource,
     _Src,
 )
-from core.ioc_state import get_state_manager
+from core.ioc_state_manager import get_state_manager
 from core.utils import get_now_str
 from core.versioned_directory import DirectoryState, VersionedDirectory
 
@@ -101,7 +101,7 @@ class IOC:
         "dir_lost"     database record exists, but the directory is gone
         "record_lost"  directory exists, but no record in the database"""
         check_ioc_name(name)
-        registered = get_state_manager().read_ioc(name, fields="id") is not None
+        registered = get_state_manager().ioc_exists(name)
         has_dir = os.path.isdir(cls._ioc_dir(name))
         if registered:
             return "intact" if has_dir else "dir_lost"
@@ -120,7 +120,7 @@ class IOC:
             try:
                 ioc = cls(name)
                 ioc._collect_check_issues()
-                if manager.read_ioc(name, fields="id") is None:
+                if not manager.ioc_exists(name):
                     ioc._register_missing_record()
                 results[name] = None
             except Exception as e:
@@ -132,7 +132,7 @@ class IOC:
         check_ioc_name(self.name)
         self._collect_check_issues()
         with self.state_manager.transaction():
-            if self.state_manager.read_ioc(self.name, fields="id") is None:
+            if not self.state_manager.ioc_exists(self.name):
                 self._register_missing_record()
         self.state_data = self._read_state()
         return self.state_data
@@ -164,7 +164,7 @@ class IOC:
         if not os.path.isdir(self.src_path):
             issues.append(IssueEntry(
                 source=IssueSource.CHECK, level=IssueLevel.ERROR,
-                code=IssueCode.STRUCTURE_INVALID, target="src",
+                code=IssueCode.STRUCTURE_INVALID,
                 message=f"source directory not found: {self.src_path}", time=get_now_str(),
             ))
         issues += self._check_repository()
@@ -191,10 +191,10 @@ class IOC:
             message += f"：{brief}"
         return status, message if len(message) <= 200 else message[:197] + "..."
 
-    def record_operation(self, level, code, message, target=""):
+    def record_operation(self, level, code, message):
         self.state_manager.add_issues(self.name, IssueSource.OPERATION, [IssueEntry(
             source=IssueSource.OPERATION, level=level, code=code,
-            target=target, message=message, time=get_now_str(),
+            message=message, time=get_now_str(),
         )])
         self.state_data = self._read_state()
 
@@ -207,7 +207,6 @@ class IOC:
                     source=IssueSource.CHECK,
                     level=IssueLevel.INFO,
                     code=IssueCode.CONFIG_MISSING,
-                    target=settings.CONFIG_FILE_NAME,
                     message=f"config file not found: {self.config_path}",
                     prompt="",
                     time=get_now_str(),
@@ -224,7 +223,6 @@ class IOC:
                     source=IssueSource.CHECK,
                     level=IssueLevel.WARNING,
                     code=IssueCode.REPO_MISSING,
-                    target="",
                     message=f"no git repository in {self.dir_path}, its history is not kept",
                     prompt="",
                     time=get_now_str(),
@@ -241,7 +239,6 @@ class IOC:
                     source=IssueSource.CHECK,
                     level=IssueLevel.ERROR,
                     code=IssueCode.REPO_UNREADABLE,
-                    target="",
                     message=f"cannot read the history of {self.dir_path}: {report['error']}",
                     prompt="",
                     time=get_now_str(),
@@ -260,7 +257,6 @@ class IOC:
                         source=IssueSource.CHECK,
                         level=IssueLevel.WARNING,
                         code=IssueCode.FILE_CHANGED,
-                        target=path,
                         message=f"{path}: {kind} since the snapshot {head[:8]}",
                         prompt="",
                         time=get_now_str(),
@@ -313,7 +309,7 @@ class IOC:
                     if not repository.is_initialized():
                         repository.init()
                         made.append(os.path.join(dir_path, ".git"))
-                    if state_manager.read_ioc(name, fields="id") is None:
+                    if not state_manager.ioc_exists(name):
                         state_manager.create_ioc(
                             name, created_at=get_now_str() if dir_path in made else None,
                         )
@@ -360,7 +356,7 @@ class IOC:
                 )
 
         with self.state_manager.transaction():
-            if self.state_manager.read_ioc(self.name, fields="id") is not None:
+            if self.state_manager.ioc_exists(self.name):
                 self.state_manager.delete_ioc(self.name)
             if prune:
                 shutil.rmtree(self.dir_path, ignore_errors=True)
@@ -393,20 +389,20 @@ class IOC:
                 if other is not None and other != self.name:
                     raise IocExistsError(_CASE_CONFLICT_MESSAGE.format(name=new_name, other=other))
                 if (
-                    manager.read_ioc(new_name, fields="id") is not None
+                    manager.ioc_exists(new_name)
                     and new_name.lower() != self.name.lower()
                 ):
                     raise IocExistsError(f"{new_name}: already registered")
                 if os.path.isdir(old_dir):
                     if os.path.exists(new_dir):
                         raise IocExistsError(f"{new_name}: directory already exists")
-                    if manager.read_ioc(self.name, fields="id") is None:
+                    if not manager.ioc_exists(self.name):
                         self._register_missing_record()
                     os.rename(old_dir, new_dir)
                     moved = True
                 elif not (
                     force and os.path.isdir(new_dir)
-                    and manager.read_ioc(self.name, fields="id") is not None
+                    and manager.ioc_exists(self.name)
                 ):
                     raise IocNotFoundError(self.name)
                 manager.update_ioc(self.name, name=new_name)
@@ -473,7 +469,7 @@ class IOC:
     def src_add(self, files, force=False):
         """把本地文件拷贝进 src/.
 
-        files: list[str] — 本地绝对路径
+        files: list[str] - 本地绝对路径
         force=True: 目标已存在时覆盖, 否则记录失败
         返回 {"success": [源文件路径], "failed": [{"file": 源文件路径, "error": 原因}]}.
         单个文件操作失败后继续处理其余文件.
@@ -532,7 +528,7 @@ class IOC:
             raise ValueError(
                 f"配置文件无效: {path}\n"
                 + "\n".join(
-                    f"  [{e.level.value}] {e.target}: {e.message}" for e in errors
+                    f"  [{e.level.value}] {e.message}" for e in errors
                 )
             )
         return cfg
@@ -558,10 +554,10 @@ class IOC:
             label = "校验错误" if has_errors else "校验警告"
             print(f"\n[{label}]")
             for issue in self.config.issues:
-                print(f"  [{issue.level.value}] {issue.target}: {issue.message}")
+                print(f"  [{issue.level.value}] {issue.message}")
 
     def config_edit(self, editor=None):
-        """编辑配置文件 — 创建临时副本, 用户编辑临时文件, 校验通过才替换.
+        """编辑配置文件 - 创建临时副本, 用户编辑临时文件, 校验通过才替换.
 
         流程:
           1. 在 IOC 目录下创建临时 .yaml 文件, 预填当前配置 (不存在则空)

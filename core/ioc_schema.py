@@ -90,17 +90,17 @@ class IssueSource(str, Enum):
 
 
 class IssueCode(str, Enum):
-    """问题或动作类型；成功、失败通过 IssueLevel 表达。"""
+    """问题或动作类型; 成功, 失败通过 IssueLevel 表达."""
 
     # source CHECK
     DIR_MISSING = "dir_missing"  # the record is there, the directory is gone
     STRUCTURE_INVALID = "structure_invalid"
     CONFIG_MISSING = "config_missing"
     CONFIG_UNREADABLE = "config_unreadable"
-    CONFIG_INVALID = "config_invalid"  # target: the field
+    CONFIG_INVALID = "config_invalid"
     REPO_MISSING = "repo_missing"
     REPO_UNREADABLE = "repo_unreadable"
-    FILE_CHANGED = "file_changed"  # target: the file
+    FILE_CHANGED = "file_changed"
     # source REPAIR
     RECORD_RESET = "record_reset"  # the directory was there, the record was lost
     CONFIG_NAME_REPAIR = "config_name_repair"
@@ -144,7 +144,6 @@ class IssueEntry(BaseModel):
     source: IssueSource
     level: IssueLevel
     code: IssueCode
-    target: str = ""
     message: str
     prompt: str = ""
     time: AwareDatetime
