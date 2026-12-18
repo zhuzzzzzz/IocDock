@@ -192,8 +192,10 @@ class IocStateManager:
             conn = self._conn
             point = None
             if self._in_tx:
-                if conn is None or not conn.in_transaction:
-                    raise RuntimeError("state database transaction is no longer active")
+                if conn is None:
+                    raise RuntimeError("state database connection is not available")
+                if not conn.in_transaction:
+                    raise RuntimeError("state database is not in an active transaction")
                 if not write:
                     yield conn
                     return
@@ -211,8 +213,10 @@ class IocStateManager:
                 )
                 started = True
                 yield conn
-                if conn is not self._conn or not conn.in_transaction:
-                    raise RuntimeError("state database transaction is no longer active")
+                if conn is not self._conn:
+                    raise RuntimeError("state database connection mismatch")
+                if not conn.in_transaction:
+                    raise RuntimeError("state database is not in an active transaction")
                 conn.execute(f"RELEASE SAVEPOINT {point}" if point else "COMMIT")
             except BaseException:
                 if started and conn is self._conn and conn.in_transaction:
