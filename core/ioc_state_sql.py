@@ -1,5 +1,3 @@
-"""SQLite schema for IOC state; schema upgrades belong to separate scripts."""
-
 from core.ioc_schema import IssueLevel, IssueSource, IocStatus
 
 SCHEMA_VERSION = 1
