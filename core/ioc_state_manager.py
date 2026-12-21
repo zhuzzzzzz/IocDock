@@ -240,9 +240,10 @@ class IocStateManager:
     def ioc_exists(self, name) -> bool:
         """判断指定名称的 IOC 是否存在, 忽略名称大小写."""
         with self._txn(False) as conn:
-            return conn.execute(
-                "SELECT 1 FROM ioc WHERE name = ?", (name,)
-            ).fetchone() is not None
+            return (
+                conn.execute("SELECT 1 FROM ioc WHERE name = ?", (name,)).fetchone()
+                is not None
+            )
 
     def read_ioc(self, name=None, fields=None):
         """仅查询 ioc 表, name=None 查询全部, 指定名称不存在时返回 None.
@@ -337,7 +338,10 @@ class IocStateManager:
             conn.executemany(
                 f"INSERT INTO issue (ioc_id, {self._ISSUE_COLUMNS})"
                 f" VALUES (?{', ?' * len(IssueEntry.model_fields)})",
-                [(ioc_id, *entry.model_dump(mode="json").values()) for entry in entries],
+                [
+                    (ioc_id, *entry.model_dump(mode="json").values())
+                    for entry in entries
+                ],
             )
         return len(entries)
 
@@ -347,7 +351,8 @@ class IocStateManager:
         return {
             field: (
                 self._TIME_ADAPTER.validate_python(value).isoformat()
-                if field.endswith("_at") and value is not None else value
+                if field.endswith("_at") and value is not None
+                else value
             )
             for field, value in fields.items()
         }
@@ -376,23 +381,22 @@ class IocStateManager:
 
 # --- 连接管理: 进程共享实例 ---
 
-# The IocStateManager shared by everything in this process. It is connected the first
-# time get_state_manager() is called, not when this module is imported, so importing
-# it needs no database (scripts/init_state_db.py relies on that), and a process that
-# forks gets its own connection instead of the parent's.
 _shared = None
 _shared_pid = None
 _shared_lock = threading.Lock()
-_inherited_managers = []
 
 
 def _after_fork():
     global _shared, _shared_pid, _shared_lock
-    # Keep inherited SQLite connections dormant instead of closing them in the child.
-    if _shared is not None:
-        _inherited_managers.append(_shared)
-    _shared = _shared_pid = None
+
+    old = _shared
+    _shared = None
+    _shared_pid = None
     _shared_lock = threading.Lock()
+
+    if old is not None:
+        old._conn = None
+        old._ident = None
 
 
 if hasattr(os, "register_at_fork"):
@@ -400,14 +404,13 @@ if hasattr(os, "register_at_fork"):
 
 
 def get_state_manager():
-    """The process-wide IocStateManager, connected on first use. A missing or broken
-    database raises here, with the errors of IocStateManager.connect()."""
     global _shared, _shared_pid
+
     with _shared_lock:
         if _shared is None or _shared_pid != os.getpid():
             manager = IocStateManager()
             manager.connect()
-            _shared, _shared_pid = manager, os.getpid()
-        manager = _shared
-    manager.connect()
-    return manager
+            _shared = manager
+            _shared_pid = os.getpid()
+
+        return _shared
