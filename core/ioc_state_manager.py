@@ -250,8 +250,10 @@ class IocStateManager:
 
         fields 可指定单个字段或字段列表, 返回所选字段的数据字典; 未指定时读取 ioc 表全部字段, 返回 IocStateSchema 对象.
         """
-        columns = self._IOC_FIELDS if fields is None else (
-            (fields,) if isinstance(fields, str) else tuple(fields)
+        columns = (
+            self._IOC_FIELDS
+            if fields is None
+            else ((fields,) if isinstance(fields, str) else tuple(fields))
         )
         if not columns:
             raise ValueError("IOC query fields cannot be empty")
@@ -264,11 +266,15 @@ class IocStateManager:
             params = () if name is None else (name,)
             if name is not None:
                 sql += " WHERE name = ?"
-            rows = conn.execute(sql + " ORDER BY name COLLATE NOCASE", params).fetchall()
+            rows = conn.execute(
+                sql + " ORDER BY name COLLATE NOCASE", params
+            ).fetchall()
             records = [
-                IocStateSchema.model_validate(dict(row))
-                if fields is None
-                else dict(row)
+                (
+                    IocStateSchema.model_validate(dict(row))
+                    if fields is None
+                    else dict(row)
+                )
                 for row in rows
             ]
             return records if name is None else (records[0] if records else None)
