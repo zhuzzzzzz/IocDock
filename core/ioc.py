@@ -13,6 +13,8 @@ from core.exceptions import (
 )
 from core.ioc_config import IocConfig
 from core.ioc_schema import (
+    IOC_NAME_PATTERN,
+    MAX_NAME_LENGTH,
     IocStatus,
     IssueCode,
     IssueEntry,
@@ -24,8 +26,7 @@ from core.ioc_state_manager import get_state_manager
 from core.utils import get_now_str
 from core.versioned_directory import DirectoryState, VersionedDirectory
 
-NAME_PATTERN = re.compile(r"[a-zA-Z][a-zA-Z0-9]+")
-MAX_NAME_LENGTH = 63
+NAME_PATTERN = re.compile(IOC_NAME_PATTERN)
 
 
 def check_ioc_name(name):
@@ -199,19 +200,7 @@ class IOC:
         self.state_data = self._read_state()
 
     def _check_config(self):
-        try:
-            self.config.load()
-        except FileNotFoundError:
-            return [
-                IssueEntry(
-                    source=IssueSource.CHECK,
-                    level=IssueLevel.INFO,
-                    code=IssueCode.CONFIG_MISSING,
-                    message=f"config file not found: {self.config_path}",
-                    prompt="",
-                    time=get_now_str(),
-                )
-            ]
+        self.config.load(expected_name=self.name)
         return list(self.config.issues)
 
     def _check_repository(self):
@@ -441,11 +430,10 @@ class IOC:
                     shutil.copy2(s, os.path.join(dest.src_path, fname))
 
         # 3. 拷贝 config, 把 basic.name 改成 dest_name
-        if src.config.file_exists():
-            src.config.load()
-            if src.config.data is not None:
-                src.config.data.basic.name = dest_name
-                src.config.save(dest.config_path)
+        src.config.load(expected_name=src.name)
+        if src.config.is_valid:
+            src.config.data.basic.name = dest_name
+            src.config.save(dest.config_path, expected_name=dest_name)
 
         # 4. dest 首次提交
         dest.repository.commit(f"copy from {src_name}")
@@ -511,15 +499,13 @@ class IOC:
     # --- 配置文件管理 --------------------------------------------------------------
 
     @staticmethod
-    def _validate_config_file(path):
-        """加载并校验一个外部 YAML 配置文件, 返回 IocConfig 对象.
-
-        Raises ValueError 当文件不存在或内容无效."""
+    def _validate_config_file(path, *, expected_name=None):
+        """加载 YAML 配置文件。指定目标项目时，拒绝名称不一致的配置。"""
         cfg = IocConfig(path=path)
-        cfg.load()
-        if not cfg.file_exists():
+        cfg.load(expected_name=expected_name, strict_name=True)
+        if cfg.is_missing:
             raise ValueError(f"配置文件不存在: {path}")
-        if cfg.data is None:
+        if not cfg.is_valid:
             errors = [
                 e
                 for e in cfg.issues
@@ -539,19 +525,22 @@ class IOC:
         cfg = IOC._validate_config_file(path)
         return cfg.data.basic.name
 
+    def _replace_config(self, path):
+        """确认配置属于当前项目后再替换文件。"""
+        self._validate_config_file(path, expected_name=self.name)
+        shutil.copy2(path, self.config_path)
+        self.config.load(expected_name=self.name)
+
     def config_show(self):
         """打印配置文件 YAML 内容, 有校验 issues 也一并打印."""
-        self.config.load()
-        if not self.config.file_exists():
+        self.config.load(expected_name=self.name)
+        if self.config.is_missing:
             print(f"[INFO] 配置文件不存在: {self.config_path}")
             return
-        try:
+        if self.config.data is not None:
             self.config.show()
-        except RuntimeError:
-            pass
         if self.config.issues:
-            has_errors = any(i.level == IssueLevel.ERROR for i in self.config.issues)
-            label = "校验错误" if has_errors else "校验警告"
+            label = "校验错误" if self.config.has_errors else "校验警告"
             print(f"\n[{label}]")
             for issue in self.config.issues:
                 print(f"  [{issue.level.value}] {issue.message}")
@@ -580,10 +569,7 @@ class IOC:
 
             subprocess.call([editor, tmp_path])
 
-            self._validate_config_file(tmp_path)
-
-            shutil.copy2(tmp_path, self.config_path)
-            self.config.load()
+            self._replace_config(tmp_path)
             self.repository.commit(f"edit config: {os.path.basename(self.config_path)}")
             print(f"配置已更新: {self.config_path}")
         except ValueError as e:
@@ -597,12 +583,7 @@ class IOC:
 
     def config_update(self, from_path):
         """从外部 YAML 文件更新 IOC 配置. 校验通过才替换."""
-        if not os.path.isfile(from_path):
-            raise FileNotFoundError(from_path)
-
-        self._validate_config_file(from_path)
-        shutil.copy2(from_path, self.config_path)
-        self.config.load()
+        self._replace_config(from_path)
         self.repository.commit(f"update config from {os.path.basename(from_path)}")
         print(f"配置已更新: {self.config_path}")
 
@@ -612,12 +593,7 @@ class IOC:
           apply:  从外部文件生成完整 IOC 项目骨架 (确保 src/ 存在)
 
         校验通过才写入."""
-        if not os.path.isfile(from_path):
-            raise FileNotFoundError(from_path)
-
-        self._validate_config_file(from_path)
-        shutil.copy2(from_path, self.config_path)
-        self.config.load()
+        self._replace_config(from_path)
 
         if not os.path.isdir(self.src_path):
             os.makedirs(self.src_path)

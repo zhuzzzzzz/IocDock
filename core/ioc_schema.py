@@ -1,13 +1,22 @@
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from enum import Enum
+from typing import Annotated
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+
+
+MAX_NAME_LENGTH = 63
+IOC_NAME_PATTERN = r"^[a-zA-Z][a-zA-Z0-9]+$"
+IocName = Annotated[str, Field(pattern=IOC_NAME_PATTERN, max_length=MAX_NAME_LENGTH)]
 
 
 class _ConfigModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid", validate_assignment=True, revalidate_instances="always"
+    )
 
 
 class _Basic(_ConfigModel):
-    name: str | None
+    name: IocName
     host: str | None
     image: str | None
     bin: str | None
@@ -185,7 +194,7 @@ class IocStateSchema(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: int = Field(gt=0)
-    name: str = Field(pattern=r"^[a-zA-Z][a-zA-Z0-9]{1,62}$")
+    name: IocName
     created_at: AwareDatetime | None = None
     status: IocStatus = IocStatus.UNKNOWN
     status_message: str = "尚未检查"

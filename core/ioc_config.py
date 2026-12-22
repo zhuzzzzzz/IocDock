@@ -12,7 +12,7 @@ from core.ioc_schema import (
     IssueSource,
     new_config,
 )
-from core.utils import atomic_write, get_dir_name, get_now_str, get_yaml_tool
+from core.utils import atomic_write, get_now_str, get_yaml_tool
 
 
 class IocConfig:
@@ -22,7 +22,36 @@ class IocConfig:
         self.path = path
         self.data = None
         self.issues = []
-        self.is_valid = False
+        self._expected_name = None
+        self._strict_name = False
+
+    def _add_issue(self, code, message, level=IssueLevel.ERROR):
+        self.issues.append(
+            IssueEntry(
+                source=IssueSource.CHECK,
+                level=level,
+                code=code,
+                message=message,
+                time=get_now_str(),
+            )
+        )
+
+    @property
+    def is_missing(self) -> bool:
+        return any(issue.code == IssueCode.CONFIG_MISSING for issue in self.issues)
+
+    @property
+    def has_errors(self) -> bool:
+        return any(issue.level == IssueLevel.ERROR for issue in self.issues)
+
+    @property
+    def has_warnings(self) -> bool:
+        return any(issue.level == IssueLevel.WARNING for issue in self.issues)
+
+    @property
+    def is_valid(self) -> bool:
+        """最近一次校验的结果。修改内存数据后可调用 validate() 刷新。"""
+        return self.data is not None and not self.has_errors
 
     def file_exists(self):
         return os.path.isfile(self.path)
@@ -35,69 +64,59 @@ class IocConfig:
         get_yaml_tool().dump(new_config(name, type=type).model_dump(), buf)
         atomic_write(path, buf.getvalue())
 
-    def load(self):
-        now = get_now_str()
+    def load(self, *, expected_name: str | None = None, strict_name: bool = False):
+        """仅在指定项目名时检查名称是否一致。巡检时告警，写入前用 strict_name 拒绝不一致。"""
         self.data = None
         self.issues = []
-        self.is_valid = False
-        if not self.file_exists():
-            raise FileNotFoundError("config file not found")
-        error = None
+        self._expected_name = expected_name
+        self._strict_name = strict_name
         try:
             with open(self.path, "r", encoding="utf-8") as f:
                 data = self._yaml.load(f)
-        except Exception as e:
-            error = f"{self.path}: {e}"
-        else:
-            if data is None:
-                error = f"{self.path}: config file is empty"
-        if error is not None:
-            self.issues.append(
-                IssueEntry(
-                    source=IssueSource.CHECK,
-                    level=IssueLevel.ERROR,
-                    code=IssueCode.CONFIG_UNREADABLE,
-                    message=error,
-                    prompt="",
-                    time=now,
-                )
+        except FileNotFoundError:
+            self._add_issue(
+                IssueCode.CONFIG_MISSING,
+                f"config file not found: {self.path}",
+                IssueLevel.INFO,
             )
             return
-        self._validate(data)
+        except Exception as e:
+            self._add_issue(IssueCode.CONFIG_UNREADABLE, f"{self.path}: {e}")
+            return
+        if data is None:
+            self._add_issue(IssueCode.CONFIG_UNREADABLE, f"{self.path}: config file is empty")
+            return
+        self._validate(data, expected_name, strict_name)
 
-    def _validate(self, data):
-        now = get_now_str()
+    def validate(self, *, expected_name=None, strict_name=None) -> bool:
+        """重新校验内存配置，默认沿用 load() 的名称检查规则。失败时保留数据以便修正。"""
+        if self.data is None:
+            return False
+        self.issues = []
+        self._validate(
+            self.data,
+            self._expected_name if expected_name is None else expected_name,
+            self._strict_name if strict_name is None else strict_name,
+        )
+        return self.is_valid
+
+    def _validate(self, data, expected_name, strict_name):
         try:
             self.data = IocConfigSchema.model_validate(data)
         except ValidationError as e:
             for err in e.errors():
                 field = ".".join(str(p) for p in err["loc"])
-                self.issues.append(
-                    IssueEntry(
-                        source=IssueSource.CHECK,
-                        level=IssueLevel.ERROR,
-                        code=IssueCode.CONFIG_INVALID,
-                        message=f"{field or '<root>'}: {err['msg']}",
-                        prompt="",
-                        time=now,
-                    )
+                self._add_issue(
+                    IssueCode.CONFIG_INVALID, f"{field or '<root>'}: {err['msg']}"
                 )
-        if self.data is not None:
-            name, dir_name = self.data.basic.name, get_dir_name(self.path)
-            if name != dir_name:
-                self.issues.append(
-                    IssueEntry(
-                        source=IssueSource.CHECK,
-                        level=IssueLevel.WARNING,
-                        code=IssueCode.CONFIG_INVALID,
-                        message=f"basic.name: {name!r} does not match directory name {dir_name!r}",
-                        prompt="",
-                        time=now,
-                    )
-                )
-        self.is_valid = self.data is not None and not any(
-            i.level in (IssueLevel.WARNING, IssueLevel.ERROR) for i in self.issues
-        )
+            return
+        name = self.data.basic.name
+        if expected_name is not None and name != expected_name:
+            self._add_issue(
+                IssueCode.CONFIG_INVALID,
+                f"basic.name: {name!r} does not match project name {expected_name!r}",
+                IssueLevel.ERROR if strict_name else IssueLevel.WARNING,
+            )
 
     def to_string(self):
         if self.data is None:
@@ -109,5 +128,10 @@ class IocConfig:
     def show(self):
         sys.stdout.write(self.to_string())
 
-    def save(self, path):
-        atomic_write(path, self.to_string())
+    def save(self, path=None, *, expected_name=None):
+        """保存前完整校验，另存到其他项目时显式传入目标项目名。"""
+        if self.data is None:
+            raise RuntimeError("config is not loaded")
+        if not self.validate(expected_name=expected_name, strict_name=True):
+            raise ValueError("\n".join(issue.message for issue in self.issues))
+        atomic_write(self.path if path is None else path, self.to_string())
