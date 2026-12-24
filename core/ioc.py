@@ -1,43 +1,52 @@
 import os
 import re
+import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
+import tempfile
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
 
 if __name__ == "__main__":
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core import settings
 from core.exceptions import (
-    IocExistsError, IocInitError, IocNotFoundError, UncommittedChangesError,
+    IocConfigError,
+    IocExistsError,
+    IocInitError,
+    IocNotFoundError,
+    IocPostCommitError,
+    UncommittedChangesError,
 )
 from core.ioc_config import IocConfig
 from core.ioc_schema import (
-    IOC_NAME_PATTERN,
-    MAX_NAME_LENGTH,
     IocStatus,
     IssueCode,
     IssueEntry,
     IssueLevel,
     IssueSource,
     _Src,
+    sort_by_priority,
 )
 from core.ioc_state_manager import get_state_manager
-from core.utils import atomic_write, get_now_str, yaml_to_string
+from core.utils import atomic_write, get_now_str, preserve_error, yaml_to_string
 from core.versioned_directory import DirectoryState, VersionedDirectory
 
-NAME_PATTERN = re.compile(IOC_NAME_PATTERN)
+NAME_PATTERN = re.compile(settings.IOC_NAME_PATTERN)
 
 
 def check_ioc_name(name):
     """Raise ValueError unless `name` can be the name of an IOC."""
     if (
         not isinstance(name, str)
-        or len(name) > MAX_NAME_LENGTH
+        or len(name) > settings.MAX_NAME_LENGTH
         or not NAME_PATTERN.fullmatch(name)
     ):
         raise ValueError(
-            f"invalid IOC name {name!r}: use 2 to {MAX_NAME_LENGTH} letters "
+            f"invalid IOC name {name!r}: use 2 to {settings.MAX_NAME_LENGTH} letters "
             "and digits, starting with a letter"
         )
 
@@ -83,15 +92,86 @@ class IOC:
     @classmethod
     def _find_case_conflict(cls, name):
         lower = name.lower()
+        names = cls._directory_names() | set(cls.list_all_iocs())
         return next(
-            (n for n in cls.list_all_iocs() if n != name and n.lower() == lower), None
+            (n for n in names if n != name and n.lower() == lower), None
         )
 
-    @classmethod
-    def list_all_iocs(cls):
-        os.makedirs(settings.IOC_REPOSITORY_HOME, exist_ok=True)
+    @staticmethod
+    def _directory_names():
+        if not os.path.isdir(settings.IOC_REPOSITORY_HOME):
+            return set()
         with os.scandir(settings.IOC_REPOSITORY_HOME) as entries:
-            return sorted(e.name for e in entries if e.is_dir())
+            return {
+                e.name for e in entries
+                if e.is_dir(follow_symlinks=False) and NAME_PATTERN.fullmatch(e.name)
+                and len(e.name) <= settings.MAX_NAME_LENGTH
+            }
+
+    @staticmethod
+    def list_all_iocs():
+        """仅查询已登记项目。目录扫描和补登记由巡检负责。"""
+        return sorted(row["name"] for row in get_state_manager().read_ioc(fields="name"))
+
+    @classmethod
+    def query(cls, filters=(), regex=False, list_from=None, load_config=False):
+        """筛选已登记项目。多个条件取交集，支持状态字段和点分隔的配置字段。"""
+        conditions = []
+        for expression in filters:
+            key, sep, value = expression.partition("=")
+            key = key.strip()
+            if not sep or not key:
+                raise ValueError(f"过滤条件应为 key=value: {expression}")
+            conditions.append((key, re.compile(value) if regex else value))
+
+        selected = None if list_from is None else set(list_from)
+        projects = []
+        for state in get_state_manager().read_ioc():
+            if selected is not None and state.name not in selected:
+                continue
+            ioc = cls(state.name)
+            ioc.state_data = state
+            values = state.model_dump(mode="json")
+            if load_config or any(key not in values for key, _ in conditions):
+                ioc._validate_project_path(allow_missing=True)
+                ioc.config.load()
+                if ioc.config.is_valid:
+                    data = ioc.config.data.model_dump()
+                    values.update(data)
+                    values.update({k: v for k, v in data["basic"].items() if k != "name"})
+            if all(cls._matches(values, key, value) for key, value in conditions):
+                projects.append(ioc)
+        return sorted(projects, key=lambda ioc: ioc.name)
+
+    @staticmethod
+    def _matches(values, key, expected):
+        value = values
+        for part in key.split("."):
+            if not isinstance(value, dict) or part not in value:
+                return False
+            value = value[part]
+        for item in value if isinstance(value, list) else [value]:
+            text = "" if item is None else str(item)
+            if isinstance(item, bool):
+                text = text.lower()
+            if isinstance(expected, re.Pattern):
+                if expected.search(text):
+                    return True
+            elif text == expected:
+                return True
+        return False
+
+    def _validate_project_path(self, *, allow_missing=False):
+        """校验 IOC 名称和项目目录路径，拒绝符号链接。
+
+        默认要求项目目录已存在。allow_missing=True 时跳过目录存在性检查。
+        此处不检查数据库登记、配置文件或 Git 仓库。
+        """
+        check_ioc_name(self.name)
+        if os.path.islink(self.dir_path):
+            raise ValueError(f"项目目录不能是符号链接: {self.dir_path}")
+        if not allow_missing and not os.path.isdir(self.dir_path):
+            raise IocNotFoundError(f"IOC 项目目录不存在: {self.dir_path}")
 
     @classmethod
     def check_presence(cls, name):
@@ -113,43 +193,62 @@ class IOC:
     @classmethod
     def refresh_all(cls):
         """巡检项目，补建缺失登记，并修正配置名称。"""
-        manager = get_state_manager()
-        registered = {record["name"] for record in manager.read_ioc(fields="name")}
-        names = sorted(set(cls.list_all_iocs()) | registered)
+        registered = set(cls.list_all_iocs())
+        names = sorted(cls._directory_names() | registered)
         results = {}
         for name in names:
             try:
                 ioc = cls(name)
-                ioc._collect_check_issues()
-                if not manager.ioc_exists(name):
-                    ioc._register_missing_record()
-                results[name] = ioc._repair_config_name()
+                # 普通删除仅留下 .git，巡检不能把已删除的项目重新登记。
+                if name not in registered and os.listdir(ioc.dir_path) == [".git"]:
+                    continue
+                ioc._refresh()
+                results[name] = None
             except Exception as e:
                 results[name] = e
         return results
 
     def refresh(self):
         """巡检项目，补建缺失登记，修正配置名称并读取状态。"""
-        check_ioc_name(self.name)
-        self._collect_check_issues()
-        with self.state_manager.transaction():
-            if not self.state_manager.ioc_exists(self.name):
-                self._register_missing_record()
-        self._repair_config_name()
+        self._refresh()
         self.state_data = self._read_state()
         return self.state_data
+
+    def _refresh(self):
+        self._validate_project_path(allow_missing=True)
+        issues = self._collect_check_issues()
+        status, message = self._check_status(issues)
+        manager = self.state_manager
+        with manager.transaction():
+            if not manager.ioc_exists(self.name):
+                self._register_missing_record()
+            manager.update_ioc(
+                self.name, status=status, status_message=message, checked_at=get_now_str()
+            )
+            manager.delete_issues(self.name, IssueSource.CHECK)
+            manager.add_issues(
+                self.name, IssueSource.CHECK, sort_by_priority(issues)[:settings.MAX_CHECK_ISSUES]
+            )
+        self._repair_config_name()
 
     def _register_missing_record(self):
         if not os.path.isdir(self.dir_path):
             raise IocNotFoundError(self.name)
-        self.state_manager.create_ioc(self.name)
+        other = self._find_case_conflict(self.name)
+        if other is not None:
+            raise IocExistsError(_CASE_CONFLICT_MESSAGE.format(name=self.name, other=other))
+        self._insert_registration(created_at=None)
+        self.state_manager.add_issues(self.name, IssueSource.REPAIR, [IssueEntry(
+            source=IssueSource.REPAIR, level=IssueLevel.INFO, code=IssueCode.RECORD_RESET,
+            message=f"补建项目登记: {self.name}", time=get_now_str(),
+        )])
 
     def _read_state(self):
         manager = self.state_manager
         with manager.transaction(write=False):
             record = manager.read_ioc(self.name)
             if record is None:
-                raise KeyError(self.name)
+                raise IocNotFoundError(f"项目尚未登记: {self.name}")
             return record.model_copy(update={"issues": manager.read_issues(self.name)})
 
     def _collect_check_issues(self):
@@ -217,27 +316,24 @@ class IOC:
         return issues
 
     def _repair_config_name(self):
-        """按最近的检查结果修正名称，返回修复失败的异常供批量巡检汇总。"""
+        """修正配置名称并记录结果，失败时由调用方决定是否继续。"""
         if not self._config_name_mismatch(self.config) or not os.path.isdir(self.dir_path):
-            return None
-        old_name = self.config.data.basic.name
+            return
+        message = f"basic.name: {self.config.data.basic.name!r} → {self.name!r}"
+        try:
+            changed = self.config.update_fields({"basic.name": self.name}, raise_on_error=True)
+        except Exception as error:
+            with preserve_error(error, "记录配置名称修复结果"):
+                self._record_name_repair(IssueLevel.ERROR, f"修正失败，{message}，原因是 {error}")
+            raise
+        if changed:
+            self._record_name_repair(IssueLevel.INFO, message)
 
-        result = self.config.update_fields({"basic.name": self.name})
-        if result is False:
-            return None
-
-        message = f"basic.name: {old_name!r} → {self.name!r}"
-        if result is None:
-            reason = "\n".join(issue.message for issue in self.config.issues)
-            message = f"修正失败，{message}，原因是 {reason}"
+    def _record_name_repair(self, level, message):
         self.state_manager.add_issues(self.name, IssueSource.REPAIR, [IssueEntry(
-            source=IssueSource.REPAIR,
-            level=IssueLevel.ERROR if result is None else IssueLevel.INFO,
-            code=IssueCode.CONFIG_NAME_REPAIR,
-            message=message,
-            time=get_now_str(),
+            source=IssueSource.REPAIR, level=level, code=IssueCode.CONFIG_NAME_REPAIR,
+            message=message, time=get_now_str(),
         )])
-        return RuntimeError(message) if result is None else None
 
     def _check_repository(self):
         report = self.repository.check()
@@ -255,6 +351,7 @@ class IOC:
             ]
         if state in (
             DirectoryState.UNREADABLE,
+            DirectoryState.IO_ERROR,
             DirectoryState.TIMEOUT,
             DirectoryState.NO_GIT,
             DirectoryState.NO_DIRECTORY,
@@ -293,63 +390,140 @@ class IOC:
 
     @classmethod
     def create(cls, name, force=False):
+        """创建空项目。强制创建时覆盖已有项目，缺登记的目录则就地补登记。"""
         check_ioc_name(name)
-        state_manager = get_state_manager()
-        dir_path = cls._ioc_dir(name)
-        src_path = os.path.join(dir_path, "src")
-        made = []  # what this call made, so that it can be taken away again
-        try:
-            with state_manager.transaction():
-                try:
-                    other = cls._find_case_conflict(name)
-                    if other is not None:
-                        raise IocExistsError(
-                            _CASE_CONFLICT_MESSAGE.format(name=name, other=other)
-                        )
-                    presence = cls.check_presence(name)
-                    if presence == "intact" or (presence != "absent" and not force):
-                        raise IocExistsError(
-                            _PRESENCE_MESSAGES[presence].format(
-                                name=name, path=dir_path
-                            )
-                        )
-                    os.makedirs(settings.IOC_REPOSITORY_HOME, exist_ok=True)
-                    if presence != "record_lost":
-                        try:
-                            os.mkdir(dir_path)  # fails if there is one, whoever made it
-                        except FileExistsError:
-                            raise IocExistsError(
-                                _PRESENCE_MESSAGES["record_lost"].format(
-                                    name=name, path=dir_path
-                                )
-                            ) from None
-                        made.append(dir_path)
-                    if not os.path.isdir(src_path):
-                        os.makedirs(src_path)
-                        made.append(src_path)
-                        # git records files, not directories: without one in it, a src/ that
-                        # is empty is gone after restoring a version made while it was empty
-                        open(os.path.join(src_path, ".gitkeep"), "a").close()
-                    repository = VersionedDirectory(dir_path)
-                    if not repository.is_initialized():
-                        repository.init()
-                        made.append(os.path.join(dir_path, ".git"))
-                    if not state_manager.ioc_exists(name):
-                        state_manager.create_ioc(
-                            name, created_at=get_now_str() if dir_path in made else None,
-                        )
-                except BaseException:
-                    # undone before the lock is let go, so nobody sees the half
-                    for path in [dir_path] if dir_path in made else made:
-                        shutil.rmtree(path, ignore_errors=True)
-                    raise
-        except IocExistsError:
-            raise
-        except Exception as e:
-            raise IocInitError(f"{name}: {e}") from e
         ioc = cls(name)
-        ioc.state_data = ioc._read_state()
+        with ioc._project_staging_dir() as (presence, staged):
+            if presence != "absent" and not force:
+                raise ioc._exists_error(presence)
+            repair = presence == "record_lost"
+            ioc._prepare_directory(staged, repair=repair)
+            with ioc._project_install_transaction(staged, presence, in_place=repair):
+                if repair:
+                    ioc._register_missing_record()
+                elif presence != "dir_lost":
+                    ioc._register_new_project()
+                ioc.record_operation(IssueLevel.INFO, IssueCode.CREATE, f"创建项目 {name}")
         return ioc
+
+    def _exists_error(self, presence):
+        return IocExistsError(
+            _PRESENCE_MESSAGES[presence].format(name=self.name, path=self.dir_path)
+        )
+
+    def _register_new_project(self):
+        manager = self.state_manager
+        if manager.ioc_exists(self.name):
+            manager.delete_ioc(self.name)
+        self._insert_registration(created_at=get_now_str())
+
+    def _insert_registration(self, *, created_at):
+        """只在新建登记时转换数据库错误，保留其他阶段的异常类型。"""
+        manager = self.state_manager
+        try:
+            manager.create_ioc(self.name, created_at=created_at, status_message="尚未检查")
+        except (sqlite3.Error, RuntimeError) as exc:
+            reason = str(exc) or type(exc).__name__
+            raise IocInitError(f"无法登记 IOC {self.name}: {reason}") from exc
+
+    @contextmanager
+    def _project_staging_dir(self):
+        """提供项目当前状态和暂存目录。准备文件期间不持有数据库写锁，退出时清理暂存目录。"""
+        self._validate_project_path(allow_missing=True)
+        os.makedirs(settings.IOC_REPOSITORY_HOME, exist_ok=True)
+        with tempfile.TemporaryDirectory(
+            prefix=".ioc-", dir=settings.IOC_REPOSITORY_HOME
+        ) as tmp:
+            staged = Path(tmp) / "new"
+            staged.mkdir()
+            yield self.presence, staged
+
+    @contextmanager
+    def _project_install_transaction(self, staged, expected_presence, *, in_place=False):
+        """在数据库写事务中复查目标、更新登记并安装暂存文件。提交失败时撤销文件变更。"""
+        # 备份留在临时目录之外，回滚失败时仍可手工恢复。
+        previous = staged.parent.with_name(staged.parent.name + ".previous")
+        target = Path(self.dir_path)
+        rollback = ExitStack()
+        try:
+            with self.state_manager.transaction():
+                self._validate_project_path(allow_missing=True)
+                other = self._find_case_conflict(self.name)
+                if other is not None:
+                    raise IocExistsError(
+                        _CASE_CONFLICT_MESSAGE.format(name=self.name, other=other)
+                    )
+                presence = self.presence
+                if presence != expected_presence:
+                    if presence == "absent":
+                        raise IocNotFoundError(self.name)
+                    raise self._exists_error(presence)
+
+                rollback.callback(setattr, self, "state_data", self.state_data)
+                yield
+
+                if in_place:
+                    self._install_updates(staged, previous, rollback)
+                else:
+                    if presence in ("intact", "record_lost"):
+                        target.rename(previous)
+                        rollback.callback(previous.rename, target)
+                    staged.rename(target)
+                    rollback.callback(target.rename, staged)
+        except BaseException as error:
+            with preserve_error(error, f"回滚项目 {self.name}，备份位置 {previous}"):
+                rollback.close()
+            raise
+        try:
+            if previous.is_dir():
+                shutil.rmtree(previous)
+            elif previous.exists():
+                previous.unlink()
+        except OSError as exc:
+            raise IocPostCommitError(
+                f"IOC {self.name} 已更新，清理旧备份 {previous} 失败: {exc}"
+            ) from exc
+
+    def _prepare_directory(self, staged, *, repair=False):
+        """新建完整骨架，或仅准备已有项目缺失的部分。"""
+        if not repair or not os.path.isdir(self.src_path):
+            (staged / "src").mkdir()
+            (staged / "src" / ".gitkeep").touch()
+        if not repair or not self.repository.is_initialized():
+            repository = VersionedDirectory(staged)
+            repository.init()
+            return repository
+
+    def _install_updates(self, staged, previous, rollback):
+        """只补入缺失的目录和已暂存的配置，保留现有源文件和 Git 历史。"""
+        for name in ("src", ".git"):
+            target = Path(self.dir_path, name)
+            if target.is_symlink():
+                raise ValueError(f"项目结构包含符号链接: {target}")
+            if not target.is_dir() and (staged / name).is_dir():
+                (staged / name).rename(target)
+                rollback.callback(target.rename, staged / name)
+
+        config = staged / settings.CONFIG_FILE_NAME
+        if config.exists():
+            target = Path(self.config_path)
+            if target.is_symlink():
+                raise ValueError(f"不支持写入符号链接: {target}")
+            if not target.exists():
+                config.replace(target)
+                rollback.callback(target.unlink, missing_ok=True)
+                return
+
+            # 硬链接保留旧内容，替换配置时不会出现原路径短暂消失的窗口。
+            config.chmod(target.stat().st_mode & 0o777)
+            os.link(target, previous)
+            try:
+                config.replace(target)
+            except BaseException as error:
+                with preserve_error(error, f"清理配置备份 {previous}"):
+                    previous.unlink()
+                raise
+            rollback.callback(previous.replace, target)
 
     def delete(self, force=False, prune=False):
         """删除 IOC.
@@ -361,14 +535,17 @@ class IOC:
             UncommittedChangesError: 有未提交改动且 force=False
             IocNotFoundError:         数据库无记录且目录不存在
         """
+        self._validate_project_path(allow_missing=True)
         presence = self.check_presence(self.name)
         if presence == "absent":
-            raise IocNotFoundError(self.name)
+            raise IocNotFoundError(f"找不到 IOC 项目 {self.name}")
 
         # 有目录时检查未提交改动
-        if os.path.isdir(self.dir_path):
-            changes = self.repository.check()["changes"]
-            if not force and any(changes.values()):
+        if os.path.isdir(self.dir_path) and not force:
+            head, _, changes = self.repository.read_state()
+            if head is None:
+                changes["added"] = [p for p in changes["added"] if p != "src/.gitkeep"]
+            if any(changes.values()):
                 raise UncommittedChangesError(
                     f"{self.name} 有未提交改动: "
                     + ", ".join(
@@ -376,15 +553,15 @@ class IOC:
                         for k in ("modified", "added", "deleted")
                         for path in changes[k]
                     )
-                    + ". 使用 force=True 强制删除",
+                    + ". 使用 --force 强制删除",
                     changes,
                 )
 
         with self.state_manager.transaction():
             if self.state_manager.ioc_exists(self.name):
                 self.state_manager.delete_ioc(self.name)
-            if prune:
-                shutil.rmtree(self.dir_path, ignore_errors=True)
+            if prune and os.path.isdir(self.dir_path):
+                shutil.rmtree(self.dir_path)
             else:
                 # 只删目录下除 .git 以外的所有东西, 保留 git 历史
                 if os.path.isdir(self.dir_path):
@@ -392,7 +569,7 @@ class IOC:
                         p = os.path.join(self.dir_path, entry)
                         if entry == ".git":
                             continue
-                        if os.path.isdir(p):
+                        if os.path.isdir(p) and not os.path.islink(p):
                             shutil.rmtree(p)
                         else:
                             os.remove(p)
@@ -402,6 +579,7 @@ class IOC:
 
         force can finish registration after the directory was already renamed.
         """
+        self._validate_project_path(allow_missing=force)
         check_ioc_name(new_name)
         if new_name == self.name:
             return self
@@ -419,166 +597,237 @@ class IOC:
                 ):
                     raise IocExistsError(f"{new_name}: already registered")
                 if os.path.isdir(old_dir):
-                    if os.path.exists(new_dir):
+                    if os.path.lexists(new_dir):
                         raise IocExistsError(f"{new_name}: directory already exists")
                     if not manager.ioc_exists(self.name):
                         self._register_missing_record()
                     os.rename(old_dir, new_dir)
                     moved = True
                 elif not (
-                    force and os.path.isdir(new_dir)
+                    force and os.path.isdir(new_dir) and not os.path.islink(new_dir)
                     and manager.ioc_exists(self.name)
                 ):
                     raise IocNotFoundError(self.name)
                 manager.update_ioc(self.name, name=new_name)
-        except BaseException:
+        except BaseException as error:
             if moved:
-                os.rename(new_dir, old_dir)
+                with preserve_error(error, f"将 {new_dir} 恢复为 {old_dir}"):
+                    os.rename(new_dir, old_dir)
             raise
+        old_name = self.name
         self.name = new_name
         self._bind_paths()
-        self._check_config()
-        self._repair_config_name()
-        self.state_data = self._read_state()
+        message = f"{old_name} → {new_name}"
+        try:
+            if os.path.lexists(self.config_path):
+                self.config.load(raise_on_error=True)
+                self._repair_config_name()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            error = IocPostCommitError(
+                f"IOC {old_name} 已重命名为 {new_name}，配置名称同步未完成: {exc}"
+            )
+            with preserve_error(error, "记录重命名结果"):
+                self.record_operation(IssueLevel.WARNING, IssueCode.RENAME, str(error))
+            raise error from exc
+        try:
+            self.record_operation(IssueLevel.INFO, IssueCode.RENAME, message)
+        except sqlite3.Error as exc:
+            raise IocPostCommitError(
+                f"IOC {old_name} 已重命名为 {new_name}，写入操作记录失败: {exc}"
+            ) from exc
         return self
 
     @classmethod
     def copy(cls, src_name, dest_name, force=False):
-        """复制 src IOC 为一个全新的 dest IOC (独立 git 历史, 不是 fork).
-
-        Raises:
-            IocNotFoundError: 源 IOC 不存在
-            IocExistsError: 目标已存在且 force=False
-            ValueError: dest_name 非法
-        """
-        src = cls(src_name)
+        """复制配置和源文件，目标使用独立 Git 历史。"""
         check_ioc_name(dest_name)
-
-        # 1. 用 create() 造一个干净的新骨架
-        dest = cls.create(dest_name, force=force)
-
-        # 2. 拷贝 src/src/ 下的真实源文件 (跳过 .gitkeep)
-        if os.path.isdir(src.src_path):
-            os.makedirs(dest.src_path, exist_ok=True)
-            for fname in os.listdir(src.src_path):
-                if fname == ".gitkeep":
-                    continue
-                s = os.path.join(src.src_path, fname)
-                if os.path.isfile(s) and not fname.startswith("."):
-                    shutil.copy2(s, os.path.join(dest.src_path, fname))
-
-        # 3. 拷贝 config, 把 basic.name 改成 dest_name
-        src.config.load()
-        if src.config.is_valid:
-            data = src.config.data.model_dump()
-            data["basic"]["name"] = dest_name
-            atomic_write(dest.config_path, yaml_to_string(data))
-
-        # 4. dest 首次提交
-        dest.repository.commit(f"copy from {src_name}")
+        src = cls(src_name)
+        src._require_src()
+        if src_name.lower() == dest_name.lower():
+            raise IocExistsError("不能将项目复制到自身")
+        if os.path.lexists(src.config_path):
+            src.config, _ = cls._validate_config_file(src.config_path)
+        dest = cls(dest_name)
+        with dest._project_staging_dir() as (presence, staged):
+            if presence != "absent" and not force:
+                raise dest._exists_error(presence)
+            repository = dest._prepare_directory(staged)
+            for filename in src._source_names():
+                shutil.copy2(os.path.join(src.src_path, filename), staged / "src" / filename)
+            if src.config.is_valid:
+                data = src.config.data.model_dump()
+                data["basic"]["name"] = dest_name
+                atomic_write(staged / settings.CONFIG_FILE_NAME, yaml_to_string(data))
+            repository.commit(f"copy from {src_name}")
+            with dest._project_install_transaction(staged, presence):
+                dest._register_new_project()
+                dest.record_operation(IssueLevel.INFO, IssueCode.COPY, f"复制自 {src_name}")
         return dest
 
     # --- 源文件管理 --------------------------------------------------------------
 
-    def _scan_src(self):
+    def _require_src(self):
+        self._validate_project_path()
+        if os.path.islink(self.src_path) or not os.path.isdir(self.src_path):
+            raise NotADirectoryError(f"源文件目录不可用: {self.src_path}")
+
+    def _source_names(self):
+        self._require_src()
         with os.scandir(self.src_path) as entries:
-            names = sorted(
-                e.name for e in entries if e.is_file() and not e.name.startswith(".")
+            return sorted(
+                e.name for e in entries
+                if e.is_file(follow_symlinks=False) and not e.name.startswith(".")
             )
-        db = [n for n in names if n.endswith(settings.DB_FILE_SUFFIXES)]
-        protocol = [n for n in names if n.endswith(settings.PROTOCOL_FILE_SUFFIXES)]
-        other = [n for n in names if n not in db and n not in protocol]
-        return _Src(db_files=db, protocol_files=protocol, other_files=other)
+
+    @staticmethod
+    def _src_filename(name):
+        name = os.fspath(name)
+        if not name or name.startswith(".") or os.path.basename(name) != name or "\0" in name:
+            raise ValueError(f"无效的源文件名: {name!r}")
+        return name
 
     def src_list(self):
-        return self._scan_src()
+        files = _Src(db_files=[], protocol_files=[], other_files=[])
+        for name in self._source_names():
+            if name.endswith(settings.DB_FILE_SUFFIXES):
+                files.db_files.append(name)
+            elif name.endswith(settings.PROTOCOL_FILE_SUFFIXES):
+                files.protocol_files.append(name)
+            else:
+                files.other_files.append(name)
+        return files
+
+    def _change_sources(self, files, code, action):
+        """逐个处理源文件，单个失败不影响其余文件。"""
+        self._require_src()
+        self._require_registration()
+        result = {"success": [], "failed": []}
+        for file in files:
+            try:
+                action(file)
+            except (OSError, ValueError) as exc:
+                result["failed"].append({"file": file, "error": str(exc)})
+            else:
+                result["success"].append(file)
+        level = IssueLevel.INFO
+        if result["failed"]:
+            level = IssueLevel.WARNING if result["success"] else IssueLevel.ERROR
+        self.record_operation(
+            level, code, f"成功 {len(result['success'])} 个，失败 {len(result['failed'])} 个"
+        )
+        return result
 
     def src_add(self, files, force=False):
-        """把本地文件拷贝进 src/.
+        """按文件名添加本地文件，默认拒绝覆盖已有文件。"""
+        def add(file):
+            if not os.path.isfile(file):
+                raise FileNotFoundError(f"源文件不存在: {file}")
+            name = self._src_filename(os.path.basename(file))
+            dest = os.path.join(self.src_path, name)
+            if os.path.lexists(dest) and (
+                not force or os.path.islink(dest) or not os.path.isfile(dest)
+            ):
+                raise FileExistsError(f"目标已存在: {dest}")
+            shutil.copy2(file, dest)
 
-        files: list[str] - 本地绝对路径
-        force=True: 目标已存在时覆盖, 否则记录失败
-        返回 {"success": [源文件路径], "failed": [{"file": 源文件路径, "error": 原因}]}.
-        单个文件操作失败后继续处理其余文件.
-        """
-        result = {"success": [], "failed": []}
-        for f in files:
-            try:
-                if not os.path.isfile(f):
-                    raise FileNotFoundError(f"源文件不存在: {f}")
-                dest = os.path.join(self.src_path, os.path.basename(f))
-                if os.path.exists(dest) and not force:
-                    raise FileExistsError(f"{dest} 已存在, 使用 force=True 覆盖")
-                shutil.copy2(f, dest)
-            except OSError as e:
-                result["failed"].append({"file": f, "error": str(e)})
-            else:
-                result["success"].append(f)
-        return result
+        return self._change_sources(files, IssueCode.SRC_ADD, add)
 
     def src_delete(self, files):
-        """从 src/ 删除指定文件 (文件名, 不是完整路径).
+        """只接受 src/ 下的文件名，禁止删除目录、隐藏文件及外部路径。"""
+        def delete(file):
+            target = os.path.join(self.src_path, self._src_filename(file))
+            if not os.path.isfile(target) or os.path.islink(target):
+                raise FileNotFoundError(f"src/ 中不存在普通文件: {file}")
+            os.remove(target)
 
-        返回 {"success": [文件名], "failed": [{"file": 文件名, "error": 原因}]}.
-        单个文件操作失败后继续处理其余文件.
-        """
-        result = {"success": [], "failed": []}
-        for f in files:
-            try:
-                target = os.path.join(self.src_path, f)
-                if not os.path.isfile(target):
-                    raise FileNotFoundError(f"src/ 中不存在: {f}")
-                os.remove(target)
-            except OSError as e:
-                result["failed"].append({"file": f, "error": str(e)})
-            else:
-                result["success"].append(f)
-        return result
+        return self._change_sources(files, IssueCode.SRC_DELETE, delete)
+
+    def src_history(self, limit=None):
+        self._validate_project_path()
+        self.repository.show_history(limit=limit)
+
+    def src_diff(self, commit=None, ref_commit=None):
+        self._validate_project_path()
+        return self.repository.diff(commit=commit, ref_commit=ref_commit)
+
+    def src_restore(self, commit, files=None, force=False):
+        """未指定文件时恢复该版本的全部源文件，保留后来新增的文件。"""
+        self._require_src()
+        self._require_registration()
+        if files is None:
+            files = [
+                os.path.basename(path)
+                for path in self.repository.list_files(commit, "src")
+                if os.path.dirname(path) == "src" and not os.path.basename(path).startswith(".")
+            ]
+        paths = list(dict.fromkeys("src/" + self._src_filename(f) for f in files))
+        for path in paths:
+            if os.path.isdir(os.path.join(self.dir_path, path)):
+                raise IsADirectoryError(path)
+        if paths:
+            self.repository.restore_files(commit, paths, force=force)
+            self.record_operation(
+                IssueLevel.INFO, IssueCode.RESTORE, f"从 {commit[:8]} 恢复 {len(paths)} 个源文件"
+            )
+        return len(paths)
 
     # --- 配置文件管理 --------------------------------------------------------------
 
     @staticmethod
     def _validate_config_file(path):
-        """加载外部 YAML 配置文件，拒绝缺失或无效的配置。"""
+        """内容无效抛出 IocConfigError，文件访问失败保留原始系统异常。"""
         cfg = IocConfig(path=path)
-        cfg.load()
-        if cfg.is_missing:
-            raise ValueError(f"配置文件不存在: {path}")
-        if not cfg.is_valid:
-            errors = [
-                e
-                for e in cfg.issues
-                if e.level in (IssueLevel.ERROR, IssueLevel.WARNING)
-            ]
-            raise ValueError(
-                f"配置文件无效: {path}\n"
-                + "\n".join(
-                    f"  [{e.level.value}] {e.message}" for e in errors
-                )
-            )
-        return cfg
+        text = cfg.load(raise_on_error=True)
+        return cfg, text
 
     @staticmethod
     def _resolve_ioc_name_from_config(path):
         """从外部 YAML 配置文件的 basic.name 字段解析 IOC 名称."""
-        cfg = IOC._validate_config_file(path)
+        cfg, _ = IOC._validate_config_file(path)
         return cfg.data.basic.name
 
-    def _replace_config(self, path):
-        """确认配置属于当前项目后再替换文件。"""
-        cfg = self._validate_config_file(path)
+    def _require_registration(self):
+        if not self.state_manager.ioc_exists(self.name):
+            raise IocNotFoundError(f"项目尚未登记: {self.name}")
+
+    def _replace_config(self, path, *, apply=False):
+        """先校验配置和项目名，再原子替换，保留 YAML 注释和排版。"""
+        self._validate_project_path(allow_missing=apply)
+        cfg, text = self._validate_config_file(path)
         mismatch = self._config_name_mismatch(cfg)
         if mismatch:
-            raise ValueError(f"配置文件无效: {path}\n  [error] {mismatch}")
-        shutil.copy2(path, self.config_path)
-        self.config.load()
+            raise IocConfigError(path, mismatch)
+        if os.path.islink(self.config_path):
+            raise ValueError(f"不支持写入符号链接: {self.config_path}")
+        action = "应用" if apply else "更新"
+        with self._project_staging_dir() as (presence, staged):
+            existing = presence in ("intact", "record_lost")
+            if apply:
+                self._prepare_directory(staged, repair=existing)
+            elif presence != "intact":
+                raise IocNotFoundError(f"项目尚未登记或目录已丢失: {self.name}")
+            atomic_write(staged / settings.CONFIG_FILE_NAME, text)
+            with self._project_install_transaction(staged, presence, in_place=existing):
+                if presence == "record_lost":
+                    self._register_missing_record()
+                elif presence == "absent":
+                    self._register_new_project()
+                self.record_operation(
+                    IssueLevel.INFO, IssueCode.CONFIG_UPDATE, f"{action}配置 {self.config_path}"
+                )
+        try:
+            self.config.load(raise_on_error=True)
+        except (OSError, IocConfigError) as exc:
+            raise IocPostCommitError(f"配置已{action}，重新读取失败: {exc}") from exc
+        print(f"配置已{action}: {self.config_path}")
 
     def config_show(self):
         """打印配置文件 YAML 内容, 有校验 issues 也一并打印."""
+        self._validate_project_path()
         issues = self._check_config()
         if self.config.is_missing:
             print(f"[ERROR] 配置文件不存在: {self.config_path}")
-            return
+            return False
         if self.config.data is not None:
             sys.stdout.write(self.config.to_string())
         if issues:
@@ -586,60 +835,26 @@ class IOC:
             print(f"\n[{label}]")
             for issue in issues:
                 print(f"  [{issue.level.value}] {issue.message}")
+        return self.config.is_valid
 
     def config_edit(self, editor=None):
-        """编辑配置文件 - 创建临时副本, 用户编辑临时文件, 校验通过才替换.
-
-        流程:
-          1. 在 IOC 目录下创建临时 .yaml 文件, 预填当前配置 (不存在则空)
-          2. 用户退出编辑器后加载临时文件 + 校验
-          3. 校验通过 → 覆盖原文件 + git commit + 清理
-          4. 校验失败 → 丢弃临时文件 + 打印错误, 原文件不动
-
-        Raises ValueError 校验失败."""
-        import tempfile
-
-        editor = editor or os.environ.get("EDITOR", "vim")
-
-        fd, tmp_path = tempfile.mkstemp(
-            suffix=".yaml", prefix="ioc-config-", dir=self.dir_path
-        )
-        os.close(fd)
-        try:
+        """编辑独立副本。编辑器成功退出且配置通过校验后才替换工作区文件。"""
+        self._validate_project_path()
+        self._require_registration()
+        command = shlex.split(editor or os.environ.get("EDITOR") or "vim")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, settings.CONFIG_FILE_NAME)
             if os.path.isfile(self.config_path):
-                shutil.copy2(self.config_path, tmp_path)
-
-            subprocess.call([editor, tmp_path])
-
-            self._replace_config(tmp_path)
-            self.repository.commit(f"edit config: {os.path.basename(self.config_path)}")
-            print(f"配置已更新: {self.config_path}")
-        except ValueError as e:
-            print(f"配置校验失败, 编辑结果未保留:\n{e}")
-            raise
-        finally:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+                shutil.copyfile(self.config_path, path)
+            else:
+                IocConfig.create_template(path, "", self.name)
+            subprocess.run([*command, path], check=True)
+            self._replace_config(path)
 
     def config_update(self, from_path):
-        """从外部 YAML 文件更新 IOC 配置. 校验通过才替换."""
+        """仅更新已存在项目的工作区配置。"""
         self._replace_config(from_path)
-        self.repository.commit(f"update config from {os.path.basename(from_path)}")
-        print(f"配置已更新: {self.config_path}")
 
     def config_apply(self, from_path):
-        """从外部 YAML 文件应用 IOC 配置. 和 update 的区别是:
-          update: 从外部文件同步到 IOC 目录
-          apply:  从外部文件生成完整 IOC 项目骨架 (确保 src/ 存在)
-
-        校验通过才写入."""
-        self._replace_config(from_path)
-
-        if not os.path.isdir(self.src_path):
-            os.makedirs(self.src_path)
-            open(os.path.join(self.src_path, ".gitkeep"), "a").close()
-
-        self.repository.commit(f"apply config from {os.path.basename(from_path)}")
-        print(f"配置已应用: {self.config_path}")
+        """应用配置，按需创建项目及 src/、Git 仓库。"""
+        self._replace_config(from_path, apply=True)

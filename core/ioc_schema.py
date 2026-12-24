@@ -3,10 +3,12 @@ from typing import Annotated
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
+from core import settings
 
-MAX_NAME_LENGTH = 63
-IOC_NAME_PATTERN = r"^[a-zA-Z][a-zA-Z0-9]+$"
-IocName = Annotated[str, Field(pattern=IOC_NAME_PATTERN, max_length=MAX_NAME_LENGTH)]
+
+IocName = Annotated[
+    str, Field(pattern=settings.IOC_NAME_PATTERN, max_length=settings.MAX_NAME_LENGTH)
+]
 
 
 class _ConfigModel(BaseModel):

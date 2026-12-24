@@ -1,5 +1,7 @@
 import os
+import sys
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime
 from io import StringIO
 
@@ -31,6 +33,19 @@ def yaml_to_string(data) -> str:
     return buf.getvalue()
 
 
+@contextmanager
+def preserve_error(error, action):
+    """处理原异常期间，清理或记录失败时保留原异常并附上失败详情。"""
+    try:
+        yield
+    except Exception as secondary:
+        message = f"{action}失败: {type(secondary).__name__}: {secondary}"
+        if hasattr(error, "add_note"):
+            error.add_note(message)
+        else:
+            print(message, file=sys.stderr)
+
+
 def atomic_write(path: str, text: str) -> None:
     directory = os.path.dirname(os.path.abspath(path))
     fd, tmp_path = tempfile.mkstemp(dir=directory, suffix=".tmp")
@@ -44,7 +59,7 @@ def atomic_write(path: str, text: str) -> None:
         else:
             os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, path)
-    except BaseException:
-        if os.path.exists(tmp_path):
+    except BaseException as error:
+        with preserve_error(error, f"清理临时文件 {tmp_path}"):
             os.remove(tmp_path)
         raise

@@ -3,7 +3,9 @@ from io import StringIO
 from pathlib import Path
 
 from pydantic import ValidationError
+from ruamel.yaml.error import YAMLError
 
+from core.exceptions import IocConfigError
 from core.ioc_schema import (
     IocConfigSchema,
     IssueCode,
@@ -70,60 +72,59 @@ class IocConfig:
             raise FileExistsError(path)
         atomic_write(path, yaml_to_string(new_config(name, type=type).model_dump()))
 
-    def load(self):
-        """清空旧数据和问题记录, 重新读取并校验配置. 失败原因记录在 issues 中."""
+    def load(self, *, raise_on_error=False):
+        """加载并校验配置，成功返回原文。巡检只记录问题，严格模式同时抛出异常。"""
         self._data = None
         self.issues = []
-        result = self._read_document(get_yaml_tool())
-        if result is not None:
-            _, data = result
+        try:
+            original, data = self._read_document(get_yaml_tool())
             self._data = self._validate(data, source=IssueSource.CHECK)
+        except (OSError, IocConfigError):
+            if raise_on_error:
+                raise
+            return None
+        return original.decode("utf-8")
 
     def _read_document(self, yaml):
         try:
             original = Path(self.path).read_bytes()
+        except OSError as exc:
+            code = (
+                IssueCode.CONFIG_MISSING
+                if isinstance(exc, FileNotFoundError)
+                else IssueCode.CONFIG_UNREADABLE
+            )
+            self._add_issue(code, str(exc), source=IssueSource.CHECK)
+            raise
+
+        try:
             data = yaml.load(original.decode("utf-8"))
-        except FileNotFoundError:
-            self._add_issue(
-                IssueCode.CONFIG_MISSING,
-                f"config file not found: {self.path}",
-                source=IssueSource.CHECK,
-            )
-            return
-        except Exception as e:
-            self._add_issue(
-                IssueCode.CONFIG_UNREADABLE,
-                f"{self.path}: {e}",
-                source=IssueSource.CHECK,
-            )
-            return
+        except (YAMLError, ValueError) as exc:
+            error = IocConfigError(self.path, str(exc))
+            self._add_issue(IssueCode.CONFIG_UNREADABLE, str(error), source=IssueSource.CHECK)
+            raise error from exc
         if data is None:
-            self._add_issue(
-                IssueCode.CONFIG_UNREADABLE,
-                f"{self.path}: config file is empty",
-                source=IssueSource.CHECK,
-            )
-            return
+            error = IocConfigError(self.path, "配置为空")
+            self._add_issue(IssueCode.CONFIG_UNREADABLE, str(error), source=IssueSource.CHECK)
+            raise error
         return original, data
 
-    def _validate(
-        self, data, raise_on_error=False, *, source: IssueSource
-    ) -> IocConfigSchema | None:
+    def _validate(self, data, *, source: IssueSource) -> IocConfigSchema:
         try:
             return IocConfigSchema.model_validate(data)
-        except ValidationError as e:
+        except ValidationError as exc:
             code = (
                 IssueCode.CONFIG_UPDATE
                 if source == IssueSource.OPERATION
                 else IssueCode.CONFIG_INVALID
             )
-            for err in e.errors():
+            messages = []
+            for err in exc.errors(include_input=False, include_url=False):
                 field = ".".join(str(p) for p in err["loc"])
                 message = f"{field or '<root>'}: {err['msg']}"
                 self._add_issue(code, message, source=source)
-            if raise_on_error:
-                raise
-            return None
+                messages.append(message)
+            raise IocConfigError(self.path, "\n".join(messages)) from exc
 
     def to_string(self) -> str:
         """将已加载的配置输出为标准 YAML 文本, 不保留源文件的注释和排版."""
@@ -131,12 +132,12 @@ class IocConfig:
             raise RuntimeError("config is not loaded")
         return yaml_to_string(self.data.model_dump())
 
-    def update_fields(self, changes: dict[str, object]) -> bool | None:
+    def update_fields(self, changes: dict[str, object], *, raise_on_error=False) -> bool | None:
         """按点分隔的路径更新磁盘配置中已有的字段, 列表需整体替换.
 
         已写入返回 True, 配置无变化返回 False. 两种情况都会清空 issues.
         每次重读原文件时刷新 CHECK 记录, 校验通过后同步内存数据.
-        更新失败返回 None, 保留历史 OPERATION 记录并追加本次问题.
+        更新失败时记录问题，默认返回 None，raise_on_error=True 时抛出异常。
 
         浅拷贝 db_load 等列表仍会保留 Pydantic 对象, YAML 无法直接序列化.
         可先导出为普通字典列表, 修改后再整体写回.
@@ -153,22 +154,15 @@ class IocConfig:
             self.issues = [
                 issue for issue in self.issues if issue.source != IssueSource.CHECK
             ]
-            result = self._read_document(yaml)
-            if result is None:
-                return None
-            original, document = result
-            current = self._validate(
-                document, raise_on_error=True, source=IssueSource.CHECK
-            )
+            original, document = self._read_document(yaml)
+            current = self._validate(document, source=IssueSource.CHECK)
             if self._data != current:
                 self._data = current
 
             for field, value in changes.items():
                 self._set_field(document, field, value)
 
-            candidate = self._validate(
-                document, raise_on_error=True, source=IssueSource.OPERATION
-            )
+            candidate = self._validate(document, source=IssueSource.OPERATION)
             changed = candidate != current
             if changed:
                 buf = StringIO()
@@ -177,21 +171,26 @@ class IocConfig:
                 text = buf.getvalue()
                 candidate = self._validate(
                     get_yaml_tool().load(text),
-                    raise_on_error=True,
                     source=IssueSource.OPERATION,
                 )
                 if path.read_bytes() != original:
-                    raise RuntimeError(f"配置文件在更新期间已发生变化: {path}")
+                    raise ValueError(f"配置文件在更新期间已发生变化: {path}")
                 atomic_write(path, text)
-        except ValidationError:
-            # _validate 已逐字段记录校验错误.
+        except IocConfigError:
+            # 读取或校验时已经记录了具体原因。
+            if raise_on_error:
+                raise
             return None
-        except Exception as exc:
+        except (OSError, ValueError, YAMLError) as exc:
             self._add_issue(
                 IssueCode.CONFIG_UPDATE,
                 f"更新配置失败: {self.path}: {str(exc)}",
                 source=IssueSource.OPERATION,
             )
+            if raise_on_error:
+                if isinstance(exc, YAMLError):
+                    raise IocConfigError(self.path, str(exc)) from exc
+                raise
             return None
 
         self._data = candidate

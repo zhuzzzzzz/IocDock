@@ -1,12 +1,42 @@
+import re
+import sqlite3
+import subprocess
+
+from core.exceptions import IocError, IocPostCommitError, VersionedDirectoryError
+
+
+# 单项命令只处理预期错误，其他异常交给 dispatch 保留完整调用栈。
+_COMMAND_ERRORS = (
+    IocError, VersionedDirectoryError, OSError, ValueError, sqlite3.Error,
+    subprocess.CalledProcessError, re.error,
+)
+
+
 class IocCommands:
     """所有 IOC 组命令的 handler. 收进类避免模块级函数覆盖内置类型 (如 list)."""
 
     @staticmethod
-    def _batch_report(names, success, failed):
+    def _print_error(label, error):
+        """已提交的操作明确提示后续失败，避免用户误以为可以直接重试。"""
+        if isinstance(error, IocPostCommitError):
+            label = "后续处理失败"
+        print(f"{label}: {str(error) or type(error).__name__}")
+        while error is not None:
+            for note in getattr(error, "__notes__", ()):
+                print(f"  {note}")
+            error = error.__cause__
+
+    @staticmethod
+    def _batch_report(names, success, failed, partial):
         """共用: 批量操作结束后的总结打印."""
-        print(f"\n共 {len(names)} 个 IOC, 成功 {success} 个, 失败 {len(failed)} 个")
+        summary = f"共 {len(names)} 个 IOC, 成功 {success} 个, 失败 {len(failed)} 个"
+        if partial:
+            summary += f", 部分成功 {len(partial)} 个"
+        print(f"\n{summary}")
         if failed:
             print(f"失败的 IOC: {', '.join(failed)}")
+        if partial:
+            print(f"已生效但后续处理失败的 IOC: {', '.join(partial)}")
 
     @staticmethod
     def _batch_exec(args_names, action, label, **kwargs):
@@ -17,15 +47,20 @@ class IocCommands:
         """
         success = 0
         failed = []
+        partial = []
         for name in args_names:
             try:
                 action(name, **kwargs)
                 print(f"IOC {name} {label}成功")
                 success += 1
+            except IocPostCommitError as e:
+                IocCommands._print_error(label, e)
+                partial.append(name)
             except Exception as e:
-                print(f"IOC {name} {label}失败: {e}")
+                IocCommands._print_error(f"IOC {name} {label}失败", e)
                 failed.append(name)
-        IocCommands._batch_report(args_names, success, failed)
+        IocCommands._batch_report(args_names, success, failed, partial)
+        return not failed and not partial
 
     # --- create 组 ---
 
@@ -53,7 +88,7 @@ class IocCommands:
     def create_project(args):
         from core.ioc import IOC
 
-        IocCommands._batch_exec(
+        return IocCommands._batch_exec(
             args.name,
             action=lambda n: IOC.create(n, force=args.force),
             label="项目创建",
@@ -66,15 +101,15 @@ class IocCommands:
         try:
             IOC.copy(args.src, args.dest, force=args.force)
             print(f"IOC {args.src} 已复制为 {args.dest}")
-        except Exception as e:
-            print(f"复制失败: {e}")
-            raise
+        except _COMMAND_ERRORS as e:
+            IocCommands._print_error("复制失败", e)
+            return False
 
     @staticmethod
     def delete_project(args):
         from core.ioc import IOC
 
-        IocCommands._batch_exec(
+        return IocCommands._batch_exec(
             args.name,
             action=lambda n: IOC(n).delete(force=args.force, prune=args.prune),
             label="删除",
@@ -87,27 +122,68 @@ class IocCommands:
         try:
             IOC(args.src).rename(args.dest)
             print(f"IOC {args.src} 已重命名为 {args.dest}")
-        except Exception as e:
-            print(f"重命名失败: {e}")
-            raise
+        except _COMMAND_ERRORS as e:
+            IocCommands._print_error("重命名失败", e)
+            return False
 
     @staticmethod
     def list(args):
         from core.ioc import IOC
 
-        names = IOC.list_all_iocs()
-        print(" ".join(names))
+        try:
+            if not (args.filter or args.list_from or args.panel or args.description):
+                print(" ".join(IOC.list_all_iocs()))
+                return
+            projects = IOC.query(
+                filters=args.filter, regex=args.regex_match, list_from=args.list_from,
+                load_config=args.panel or args.description,
+            )
+        except _COMMAND_ERRORS as e:
+            IocCommands._print_error("查询失败", e)
+            return False
+        if not (args.panel or args.description):
+            print(" ".join(ioc.name for ioc in projects))
+            return
+
+        from tabulate import tabulate
+
+        rows = []
+        for ioc in projects:
+            basic = ioc.config.data.basic if ioc.config.is_valid else None
+            description = basic.description if basic else ""
+            if args.panel:
+                state = ioc.state_data
+                rows.append([
+                    ioc.name, basic.host if basic else "", description,
+                    state.status.value, state.status_message, state.checked_at,
+                ])
+            else:
+                rows.append([ioc.name, description])
+        headers = ["IOC", "Host", "描述", "状态", "说明", "检查时间"] if args.panel else ["IOC", "描述"]
+        print(tabulate(rows, headers=headers))
 
     @staticmethod
     def project_config_show(args):
         from core.ioc import IOC
 
-        for name in args.name:
+        names = args.name
+        if args.regex_match:
+            try:
+                patterns = [re.compile(name) for name in names]
+                names = [n for n in IOC.list_all_iocs() if any(p.search(n) for p in patterns)]
+            except _COMMAND_ERRORS as e:
+                IocCommands._print_error("筛选项目失败", e)
+                return False
+        success = True
+        for name in names:
             print(f"\n=== {name} ===")
             try:
-                IOC(name).config_show()
+                if not IOC(name).config_show():
+                    success = False
             except Exception as e:
-                print(f"读取失败: {e}")
+                IocCommands._print_error("读取失败", e)
+                success = False
+        return success
 
     @staticmethod
     def project_config_edit(args):
@@ -115,8 +191,9 @@ class IocCommands:
 
         try:
             IOC(args.name).config_edit()
-        except Exception:
-            pass  # config_edit 内部已打印校验错误
+        except _COMMAND_ERRORS as e:
+            IocCommands._print_error("编辑失败", e)
+            return False
 
     @staticmethod
     def project_config_update(args):
@@ -125,9 +202,9 @@ class IocCommands:
         try:
             ioc_name = IOC._resolve_ioc_name_from_config(args.path)
             IOC(ioc_name).config_update(args.path)
-        except Exception as e:
-            print(f"更新失败: {e}")
-            raise
+        except _COMMAND_ERRORS as e:
+            IocCommands._print_error("更新失败", e)
+            return False
 
     @staticmethod
     def project_config_apply(args):
@@ -136,20 +213,19 @@ class IocCommands:
         try:
             ioc_name = IOC._resolve_ioc_name_from_config(args.path)
             IOC(ioc_name).config_apply(args.path)
-        except Exception as e:
-            print(f"应用失败: {e}")
-            raise
+        except _COMMAND_ERRORS as e:
+            IocCommands._print_error("应用失败", e)
+            return False
 
     @staticmethod
     def project_src_list(args):
         from core.ioc import IOC
 
         try:
-            ioc = IOC(args.name)
-        except Exception as e:
-            print(f"打开 IOC 失败: {e}")
-            raise
-        files = ioc.src_list()
+            files = IOC(args.name).src_list()
+        except _COMMAND_ERRORS as e:
+            IocCommands._print_error("读取源文件失败", e)
+            return False
         shown = False
         for label, items in [
             ("DB 文件", files.db_files),
@@ -174,9 +250,9 @@ class IocCommands:
             for failure in result["failed"]:
                 print(f"添加失败: {failure['file']}: {failure['error']}")
             return not result["failed"]
-        except Exception as e:
-            print(f"添加失败: {e}")
-            raise
+        except _COMMAND_ERRORS as e:
+            IocCommands._print_error("添加失败", e)
+            return False
 
     @staticmethod
     def project_src_delete(args):
@@ -188,19 +264,19 @@ class IocCommands:
             for failure in result["failed"]:
                 print(f"删除失败: {failure['file']}: {failure['error']}")
             return not result["failed"]
-        except Exception as e:
-            print(f"删除失败: {e}")
-            raise
+        except _COMMAND_ERRORS as e:
+            IocCommands._print_error("删除失败", e)
+            return False
 
     @staticmethod
     def project_src_history(args):
         from core.ioc import IOC
 
         try:
-            IOC(args.name).repository.show_history(limit=args.limit)
-        except Exception as e:
-            print(f"查看历史失败: {e}")
-            raise
+            IOC(args.name).src_history(limit=args.limit)
+        except _COMMAND_ERRORS as e:
+            IocCommands._print_error("查看历史失败", e)
+            return False
 
     @staticmethod
     def project_src_diff(args):
@@ -208,30 +284,22 @@ class IocCommands:
         from core.ioc import IOC
 
         try:
-            ioc = IOC(args.name)
-            if args.ref_commit:
-                content = ioc.repository.diff(
-                    commit=args.obj_commit, ref_commit=args.ref_commit
-                )
-            else:
-                content = ioc.repository.diff(commit=args.obj_commit)
+            content = IOC(args.name).src_diff(commit=args.obj_commit, ref_commit=args.ref_commit)
             sys.stdout.write(content)
-        except Exception as e:
-            print(f"查看差异失败: {e}")
-            raise
+        except _COMMAND_ERRORS as e:
+            IocCommands._print_error("查看差异失败", e)
+            return False
 
     @staticmethod
     def project_src_restore(args):
         from core.ioc import IOC
 
         try:
-            IOC(args.name).repository.restore_file(
-                args.commit, args.file, force=args.force
-            )
-            print(f"已从 {args.commit[:8]} 恢复 {len(args.file)} 个文件")
-        except Exception as e:
-            print(f"恢复失败: {e}")
-            raise
+            count = IOC(args.name).src_restore(args.commit, args.file, force=args.force)
+            print(f"已从 {args.commit[:8]} 恢复 {count} 个文件")
+        except _COMMAND_ERRORS as e:
+            IocCommands._print_error("恢复失败", e)
+            return False
 
     # --- execute 组占位 (待业务构建模块) --------------------------------------
 
@@ -275,7 +343,7 @@ COMMANDS = {
                 "_handler": IocCommands.create_project,
                 "_args": [
                     (["name"], dict(nargs="+", help="IOC 项目名称")), # fmt: skip
-                    (["--force", "-f"], dict(action="store_true", help="强制覆盖创建")), # fmt: skip
+                    (["--force", "-f"], dict(action="store_true", help="覆盖已登记项目及其 Git 历史，未登记目录则补登记")), # fmt: skip
                 ],
             },
             "copy": {
@@ -284,7 +352,7 @@ COMMANDS = {
                 "_args": [
                     (["src"], dict(help="源 IOC 项目名称")), # fmt: skip
                     (["dest"], dict(help="新 IOC 项目名称")), # fmt: skip
-                    (["--force", "-f"], dict(action="store_true", help="强制覆盖创建")), # fmt: skip
+                    (["--force", "-f"], dict(action="store_true", help="覆盖目标项目及其 Git 历史")), # fmt: skip
                 ],
             },
         },
@@ -313,7 +381,7 @@ COMMANDS = {
             "_args": [
                 (["--panel", "-p"], dict(action="store_true", help="以信息面板形式显示 IOC 项目")), # fmt: skip
                 (["--description", "-d"], dict(action="store_true", help="仅显示 IOC 项目描述信息")), # fmt: skip
-                (["--filter", "-f"], dict(action="append", help="过滤器(key=value, 可多次使用)", default=[])), # fmt: skip
+                (["--filter", "-f"], dict(action="append", help="过滤器(key=value, 如 host=swarm、status=normal、build.modules=autosave)，多次指定取交集", default=[])), # fmt: skip
                 (["--regex-match", "-r"], dict(action="store_true", help="基于正则表达式匹配过滤器")), # fmt: skip
                 (["--list-from"], dict(nargs="+", help="从给定源列表中筛选 IOC 项目")), # fmt: skip
             ],
@@ -343,7 +411,7 @@ COMMANDS = {
                 ],
             },
             "apply": {
-                "_help": "应用 IOC 项目配置文件, 生成可部署项目",
+                "_help": "应用 IOC 项目配置文件，按需创建项目目录和 Git 仓库",
                 "_handler": IocCommands.project_config_apply,
                 "_args": [
                     (["path"], dict(help="要应用的 IOC 项目配置文件路径")), # fmt: skip
@@ -383,7 +451,7 @@ COMMANDS = {
                 "_handler": IocCommands.project_src_history,
                 "_args": [
                     (["name"], dict(help="目标 IOC 项目名称")), # fmt: skip
-                    (["--limit", "-l"], dict(help="限制显示的历史版本数量")), # fmt: skip
+                    (["--limit", "-l"], dict(type=int, help="限制显示的历史版本数量")), # fmt: skip
                 ],
             },
             "diff": {
@@ -400,7 +468,7 @@ COMMANDS = {
                 "_handler": IocCommands.project_src_restore,
                 "_args": [
                     (["name"], dict(help="目标 IOC 项目名称")), # fmt: skip
-                    (["--file", "-f"], dict(action="append", help="要恢复的源文件名称, 可重复指定多个")), # fmt: skip
+                    (["--file", "-f"], dict(action="append", help="要恢复的源文件名，可重复指定。默认恢复该版本全部源文件，保留新增文件")), # fmt: skip
                     (["--commit", "-c"], dict(required=True, help="要恢复的版本")), # fmt: skip
                     (["--force", "-F"], dict(action="store_true", help="丢弃未提交改动强制恢复")), # fmt: skip
                 ],

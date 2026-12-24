@@ -6,6 +6,10 @@ REPOSITORY_DIR = USER_HOME + "/repository"
 
 IOC_REPOSITORY_HOME = REPOSITORY_DIR + "/ioc"
 
+# IOC 名称以字母开头，后面至少有一个字母或数字。
+IOC_NAME_PATTERN = r"^[a-zA-Z][a-zA-Z0-9]+$"
+MAX_NAME_LENGTH = 40
+
 # the name of the config file in the directory of an IOC
 CONFIG_FILE_NAME = "ioc-config.yaml"
 

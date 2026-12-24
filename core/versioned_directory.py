@@ -14,6 +14,7 @@ from core.exceptions import (
     UncommittedChangesError,
     VersionedDirectoryError,
 )
+from core.utils import preserve_error
 
 DEFAULT_HISTORY_LIMIT = 100
 
@@ -22,6 +23,7 @@ class DirectoryState(str, Enum):
 
     NO_DIRECTORY = "no_directory"  # the directory is not there, or is not a directory
     NO_GIT = "no_git"  # git is not installed, or not in PATH
+    IO_ERROR = "io_error"  # a filesystem error is not evidence of repository damage
     NO_REPOSITORY = "no_repository"  # there is no .git in the directory
     UNREADABLE = "unreadable"  # there is, but git says it cannot read it
     TIMEOUT = "timeout"  # git did not answer in time: nothing is known about it
@@ -32,6 +34,7 @@ class DirectoryState(str, Enum):
 _UNKNOWN_STATES = (
     DirectoryState.NO_DIRECTORY,
     DirectoryState.NO_GIT,
+    DirectoryState.IO_ERROR,
     DirectoryState.TIMEOUT,
 )
 
@@ -153,8 +156,10 @@ class VersionedDirectory:
         the same commit, even when another process makes a commit meanwhile."""
         try:
             self._check_directory()
-        except OSError as e:
+        except (FileNotFoundError, NotADirectoryError) as e:
             return self._report(DirectoryState.NO_DIRECTORY, error=str(e))
+        except OSError as e:
+            return self._report(DirectoryState.IO_ERROR, error=str(e))
         if shutil.which("git") is None:
             return self._report(
                 DirectoryState.NO_GIT, error="git is not installed or not in PATH"
@@ -162,9 +167,11 @@ class VersionedDirectory:
         if not self.is_initialized():
             return self._report(DirectoryState.NO_REPOSITORY)
         try:
-            head, branch, changes = self._read_state()
+            head, branch, changes = self.read_state()
         except GitTimeoutError as e:
             return self._report(DirectoryState.TIMEOUT, error=str(e))
+        except OSError as e:
+            return self._report(DirectoryState.IO_ERROR, error=str(e))
         except VersionedDirectoryError as e:
             return self._report(DirectoryState.UNREADABLE, error=str(e))
         state = DirectoryState.OK if head is not None else DirectoryState.NO_COMMIT
@@ -183,8 +190,8 @@ class VersionedDirectory:
             "error": error,
         }
 
-    def _read_state(self):
-        """Read the latest commit and what differs from it, for check().
+    def read_state(self):
+        """Read the latest commit and changes, propagating errors to the caller.
 
         Returns (head, branch, changes), all from one git command, so that they are
         about the same commit. See _get_status_with_head().
@@ -197,6 +204,8 @@ class VersionedDirectory:
                                      repository would be wrong.
             GitTimeoutError          git did not answer in time. That says nothing about
                                      damage."""
+        if not self.is_initialized():
+            raise VersionedDirectoryError(f"no git repository in {self.path}")
         head, branch, changes = self._get_status_with_head()
         if head is None:
             remembered = self._get_last_logged_commit()
@@ -216,7 +225,7 @@ class VersionedDirectory:
         try:
             with open(os.path.join(self.path, ".git", "logs", "HEAD"), "rb") as f:
                 lines = f.read().decode("utf-8", "replace").split("\n")
-        except OSError:
+        except FileNotFoundError:
             return None
         for line in reversed([line for line in lines if line.strip()][-50:]):
             fields = line.split(" ", 2)  # <old id> <new id> <who and when>	<what>
@@ -637,6 +646,13 @@ class VersionedDirectory:
             self._git("clean", "--force", "-d", timeout=self.write_timeout)
             return self._commit(f"restore {full[:8]}")
 
+    def list_files(self, commit, directory):
+        """列出指定提交中目录下的文件，路径相对于仓库根目录。"""
+        full = self._resolve(commit)
+        prefix = self._relative(directory) + "/"
+        out = self._git("ls-tree", "-r", "-z", "--name-only", full, "--", prefix).stdout
+        return [path for path in out.split("\0") if path]
+
     def restore_file(self, commit, path, force=False):
         """Make the file `path` what it was at `commit`, and nothing else.
 
@@ -660,19 +676,32 @@ class VersionedDirectory:
             UncommittedChangesError  see above
 
         Note: it takes the lock."""
+        return self.restore_files(commit, [path], force=force)
+
+    def restore_files(self, commit, paths, force=False):
+        """先检查所有目标文件，再一次检出并单独提交，保留其他文件的改动。"""
         full = self._resolve(commit)
-        name = self._relative(path)
-        kind = self._git("cat-file", "-t", f"{full}:{name}", check=False)
-        if kind.returncode != 0 or kind.stdout.strip() != "blob":
-            raise VersionedDirectoryError(
-                f"{name} is not a file in commit {full[:8]} of {self.path}"
-            )
+        names = dict.fromkeys(self._relative(path) for path in paths)
+        if not names:
+            raise ValueError("no files to restore")
+        # ls-tree -z 每条记录为 "mode type id\tpath\0"，文件名本身也可能含制表符。
+        out = self._git("ls-tree", "-z", full, "--", *names).stdout
+        blobs = set()
+        for entry in out.split("\0"):
+            metadata, sep, name = entry.partition("\t")
+            if sep and metadata.split()[1] == "blob":
+                blobs.add(name)
+        for name in names:
+            if name not in blobs:
+                raise VersionedDirectoryError(
+                    f"{name} is not a file in commit {full[:8]} of {self.path}"
+                )
         with self._writing():
             if not force:
                 status = self.status()
                 changes = {
-                    "modified": [p for p in status["modified"] if p == name],
-                    "added": [p for p in status["added"] if p == name],
+                    "modified": [p for p in status["modified"] if p in names],
+                    "added": [p for p in status["added"] if p in names],
                     "deleted": [],
                 }
                 if changes["modified"] or changes["added"]:
@@ -680,10 +709,10 @@ class VersionedDirectory:
                         self._uncommitted_message(changes), changes
                     )
             # into the directory and into the index
-            self._git("checkout", full, "--", name, timeout=self.write_timeout)
+            self._git("checkout", full, "--", *names, timeout=self.write_timeout)
             if (
                 self._git(
-                    "diff", "--cached", "--quiet", "--", name, check=False
+                    "diff", "--cached", "--quiet", "--", *names, check=False
                 ).returncode
                 == 0
             ):
@@ -693,10 +722,10 @@ class VersionedDirectory:
                 "--quiet",
                 "--no-verify",
                 "-m",
-                f"restore {name} from {full[:8]}",
+                f"restore {', '.join(names)} from {full[:8]}",
                 "--only",
                 "--",
-                name,
+                *names,
                 timeout=self.write_timeout,
             )
             return self.head()
@@ -728,18 +757,21 @@ class VersionedDirectory:
         Raises VersionedDirectoryError, and changes nothing, unless check() says
         UNREADABLE (git itself says it cannot read the repository). So: not when there
         is no repository (init() makes one), not when it works, and not when git could
-        not tell (NO_DIRECTORY, NO_GIT, TIMEOUT), which is no proof of damage.
+        not tell (NO_DIRECTORY, NO_GIT, IO_ERROR, TIMEOUT), which is no proof of damage.
 
         Note: it takes no lock, and is for one person at a time."""
-        state = self.check()["state"]
+        report = self.check()
+        state = report["state"]
         if state is DirectoryState.NO_REPOSITORY:
             raise VersionedDirectoryError(
                 f"there is no repository in {self.path} to repair, init() makes one"
             )
+        if state is DirectoryState.TIMEOUT:
+            raise GitTimeoutError(report["error"])
         if state in _UNKNOWN_STATES:
             raise VersionedDirectoryError(
                 f"git could not tell whether the repository in {self.path} is broken "
-                f"({state}), so nothing is changed"
+                f"({state}: {report['error']}), so nothing is changed"
             )
         if state is not DirectoryState.UNREADABLE:
             raise VersionedDirectoryError(
@@ -755,25 +787,18 @@ class VersionedDirectory:
         while os.path.exists(moved):
             number += 1
             moved = f"{git_dir}.broken-{stamp}-{number}"
-        try:
-            os.rename(git_dir, moved)
-        except OSError as e:
-            raise VersionedDirectoryError(f"cannot move {git_dir} aside: {e}") from e
+        os.rename(git_dir, moved)
         try:
             self.init()
             commit = self._commit(
                 f"repair: the history starts again, the old one is in {os.path.basename(moved)}"
             )
-        except BaseException:
-            shutil.rmtree(
-                git_dir, ignore_errors=True
-            )  # whatever there is of the new one
-            try:
+        except BaseException as error:
+            with preserve_error(error, f"清理未完成的 Git 仓库 {git_dir}"):
+                if os.path.isdir(git_dir):
+                    shutil.rmtree(git_dir)
+            with preserve_error(error, f"从 {moved} 恢复原 Git 仓库"):
                 os.rename(moved, git_dir)
-            except OSError as e:
-                raise VersionedDirectoryError(
-                    f"the repair failed, and the old .git could not be put back, it is {moved}: {e}"
-                ) from e
             raise
         return {"restarted": True, "moved_to": moved, "commit": commit}
 
@@ -789,10 +814,9 @@ class VersionedDirectory:
         try:
             with open(head_file, "rb") as f:
                 before = f.read()
-        except OSError:
+        except FileNotFoundError:
             before = None
-        mended = None
-        could_not_tell = None
+        report = None
         try:
             with open(head_file, "wb") as f:
                 f.write(b"ref: refs/heads/main\n")
@@ -803,33 +827,34 @@ class VersionedDirectory:
                     self._git("update-ref", "refs/heads/main", remembered)
                     report = self.check()
             if report["state"] is DirectoryState.OK:
-                mended = report["head"]
-            elif report["state"] in _UNKNOWN_STATES:
-                could_not_tell = report["error"]
-        except (OSError, VersionedDirectoryError) as e:
-            if isinstance(e, GitTimeoutError):
-                could_not_tell = str(e)
-        if mended is None:
-            self._put_back(head_file, before)
-        if could_not_tell is not None:
+                return report["head"]
+            if report["state"] is DirectoryState.TIMEOUT:
+                raise GitTimeoutError(report["error"])
+        except (OSError, GitTimeoutError) as error:
+            with preserve_error(error, f"恢复 {head_file}"):
+                self._put_back(head_file, before)
+            raise
+        except VersionedDirectoryError:
+            # The damaged pointers could not be repaired. Try rebuilding the repository.
+            pass
+        self._put_back(head_file, before)
+        if report is not None and report["state"] in _UNKNOWN_STATES:
             raise VersionedDirectoryError(
-                f"git could not be asked, nothing is changed: {could_not_tell}"
+                f"git could not be asked, nothing is changed: {report['error']}"
             )
-        return mended
+        return None
 
     @staticmethod
     def _put_back(path, content):
-        """Write `content` back to `path`, or remove `path` when `content` is None.
-
-        For undoing: errors are ignored."""
-        try:
-            if content is None:
+        """Restore the original HEAD, or remove it when originally missing."""
+        if content is None:
+            try:
                 os.remove(path)
-            else:
-                with open(path, "wb") as f:
-                    f.write(content)
-        except OSError:
-            pass
+            except FileNotFoundError:
+                pass
+        else:
+            with open(path, "wb") as f:
+                f.write(content)
 
     # ---- what the rest stands on -----------------------------------------------------
 
@@ -903,13 +928,7 @@ class VersionedDirectory:
             yield
             return
         lock_path = os.path.join(self.path, ".git", "iocdock.lock")
-        try:
-            lock = open(lock_path, "a")
-        except OSError as e:
-            raise VersionedDirectoryError(
-                f"cannot open the lock {lock_path}: {e}"
-            ) from e
-        with lock:
+        with open(lock_path, "a") as lock:
             deadline = time.monotonic() + self.write_timeout
             while True:
                 try:
@@ -922,10 +941,6 @@ class VersionedDirectory:
                             f"(waited {self.write_timeout}s)"
                         ) from None
                     time.sleep(0.02)
-                except OSError as e:
-                    raise VersionedDirectoryError(
-                        f"cannot take the lock {lock_path}: {e}"
-                    ) from e
             yield
 
     def _check_directory(self):

@@ -1,12 +1,29 @@
-class IocNotFoundError(Exception):
-    pass
+class IocError(Exception):
+    """IOC 项目操作中可预期的业务错误。"""
 
 
-class IocInitError(Exception):
-    pass
+class IocNotFoundError(IocError):
+    """操作所需的 IOC 不存在。"""
 
-class IocExistsError(Exception):
-    pass
+
+class IocInitError(IocError):
+    """无法初始化 IOC 项目登记。"""
+
+
+class IocExistsError(IocError):
+    """目标项目已存在或名称冲突。"""
+
+
+class IocConfigError(ValueError):
+    """配置内容有误。文件访问失败仍由 OSError 及其子类表示。"""
+
+    def __init__(self, path, detail):
+        self.path = path
+        super().__init__(f"配置文件 {path} 无效: {detail}")
+
+
+class IocPostCommitError(IocError):
+    """项目变更已提交，只有后续处理失败。调用方不应直接重试整个操作。"""
 
 
 class VersionedDirectoryError(Exception):
