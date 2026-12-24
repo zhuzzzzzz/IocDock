@@ -10,9 +10,7 @@ IocName = Annotated[str, Field(pattern=IOC_NAME_PATTERN, max_length=MAX_NAME_LEN
 
 
 class _ConfigModel(BaseModel):
-    model_config = ConfigDict(
-        extra="forbid", validate_assignment=True, revalidate_instances="always"
-    )
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
 
 class _Basic(_ConfigModel):

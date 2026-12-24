@@ -23,7 +23,7 @@ from core.ioc_schema import (
     _Src,
 )
 from core.ioc_state_manager import get_state_manager
-from core.utils import get_now_str
+from core.utils import atomic_write, get_now_str, yaml_to_string
 from core.versioned_directory import DirectoryState, VersionedDirectory
 
 NAME_PATTERN = re.compile(IOC_NAME_PATTERN)
@@ -112,7 +112,7 @@ class IOC:
 
     @classmethod
     def refresh_all(cls):
-        """Inspect IOC projects and register missing records."""
+        """巡检项目，补建缺失登记，并修正配置名称。"""
         manager = get_state_manager()
         registered = {record["name"] for record in manager.read_ioc(fields="name")}
         names = sorted(set(cls.list_all_iocs()) | registered)
@@ -123,18 +123,19 @@ class IOC:
                 ioc._collect_check_issues()
                 if not manager.ioc_exists(name):
                     ioc._register_missing_record()
-                results[name] = None
+                results[name] = ioc._repair_config_name()
             except Exception as e:
                 results[name] = e
         return results
 
     def refresh(self):
-        """Inspect and read IOC state, registering a missing record."""
+        """巡检项目，补建缺失登记，修正配置名称并读取状态。"""
         check_ioc_name(self.name)
         self._collect_check_issues()
         with self.state_manager.transaction():
             if not self.state_manager.ioc_exists(self.name):
                 self._register_missing_record()
+        self._repair_config_name()
         self.state_data = self._read_state()
         return self.state_data
 
@@ -199,9 +200,44 @@ class IOC:
         )])
         self.state_data = self._read_state()
 
+    def _config_name_mismatch(self, config):
+        if config.is_valid and config.data.basic.name != self.name:
+            return f"basic.name: {config.data.basic.name!r} does not match project name {self.name!r}"
+        return None
+
     def _check_config(self):
-        self.config.load(expected_name=self.name)
-        return list(self.config.issues)
+        self.config.load()
+        issues = list(self.config.issues)
+        mismatch = self._config_name_mismatch(self.config)
+        if mismatch:
+            issues.append(IssueEntry(
+                source=IssueSource.CHECK, level=IssueLevel.WARNING,
+                code=IssueCode.CONFIG_INVALID, message=mismatch, time=get_now_str(),
+            ))
+        return issues
+
+    def _repair_config_name(self):
+        """按最近的检查结果修正名称，返回修复失败的异常供批量巡检汇总。"""
+        if not self._config_name_mismatch(self.config) or not os.path.isdir(self.dir_path):
+            return None
+        old_name = self.config.data.basic.name
+
+        result = self.config.update_fields({"basic.name": self.name})
+        if result is False:
+            return None
+
+        message = f"basic.name: {old_name!r} → {self.name!r}"
+        if result is None:
+            reason = "\n".join(issue.message for issue in self.config.issues)
+            message = f"修正失败，{message}，原因是 {reason}"
+        self.state_manager.add_issues(self.name, IssueSource.REPAIR, [IssueEntry(
+            source=IssueSource.REPAIR,
+            level=IssueLevel.ERROR if result is None else IssueLevel.INFO,
+            code=IssueCode.CONFIG_NAME_REPAIR,
+            message=message,
+            time=get_now_str(),
+        )])
+        return RuntimeError(message) if result is None else None
 
     def _check_repository(self):
         report = self.repository.check()
@@ -401,6 +437,8 @@ class IOC:
             raise
         self.name = new_name
         self._bind_paths()
+        self._check_config()
+        self._repair_config_name()
         self.state_data = self._read_state()
         return self
 
@@ -430,10 +468,11 @@ class IOC:
                     shutil.copy2(s, os.path.join(dest.src_path, fname))
 
         # 3. 拷贝 config, 把 basic.name 改成 dest_name
-        src.config.load(expected_name=src.name)
+        src.config.load()
         if src.config.is_valid:
-            src.config.data.basic.name = dest_name
-            src.config.save(dest.config_path, expected_name=dest_name)
+            data = src.config.data.model_dump()
+            data["basic"]["name"] = dest_name
+            atomic_write(dest.config_path, yaml_to_string(data))
 
         # 4. dest 首次提交
         dest.repository.commit(f"copy from {src_name}")
@@ -499,10 +538,10 @@ class IOC:
     # --- 配置文件管理 --------------------------------------------------------------
 
     @staticmethod
-    def _validate_config_file(path, *, expected_name=None):
-        """加载 YAML 配置文件。指定目标项目时，拒绝名称不一致的配置。"""
+    def _validate_config_file(path):
+        """加载外部 YAML 配置文件，拒绝缺失或无效的配置。"""
         cfg = IocConfig(path=path)
-        cfg.load(expected_name=expected_name, strict_name=True)
+        cfg.load()
         if cfg.is_missing:
             raise ValueError(f"配置文件不存在: {path}")
         if not cfg.is_valid:
@@ -527,22 +566,25 @@ class IOC:
 
     def _replace_config(self, path):
         """确认配置属于当前项目后再替换文件。"""
-        self._validate_config_file(path, expected_name=self.name)
+        cfg = self._validate_config_file(path)
+        mismatch = self._config_name_mismatch(cfg)
+        if mismatch:
+            raise ValueError(f"配置文件无效: {path}\n  [error] {mismatch}")
         shutil.copy2(path, self.config_path)
-        self.config.load(expected_name=self.name)
+        self.config.load()
 
     def config_show(self):
         """打印配置文件 YAML 内容, 有校验 issues 也一并打印."""
-        self.config.load(expected_name=self.name)
+        issues = self._check_config()
         if self.config.is_missing:
-            print(f"[INFO] 配置文件不存在: {self.config_path}")
+            print(f"[ERROR] 配置文件不存在: {self.config_path}")
             return
         if self.config.data is not None:
-            self.config.show()
-        if self.config.issues:
+            sys.stdout.write(self.config.to_string())
+        if issues:
             label = "校验错误" if self.config.has_errors else "校验警告"
             print(f"\n[{label}]")
-            for issue in self.config.issues:
+            for issue in issues:
                 print(f"  [{issue.level.value}] {issue.message}")
 
     def config_edit(self, editor=None):
@@ -564,7 +606,7 @@ class IOC:
         )
         os.close(fd)
         try:
-            if self.config.file_exists():
+            if os.path.isfile(self.config_path):
                 shutil.copy2(self.config_path, tmp_path)
 
             subprocess.call([editor, tmp_path])

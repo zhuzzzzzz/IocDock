@@ -1,6 +1,7 @@
 import os
 import tempfile
 from datetime import datetime
+from io import StringIO
 
 
 def get_dir_name(path):
@@ -11,15 +12,23 @@ def get_now_str():
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def get_yaml_tool():
+def get_yaml_tool(*, round_trip=False):
     from ruamel.yaml import YAML
 
-    yaml = YAML(typ="safe")
+    yaml = YAML(typ="rt" if round_trip else "safe")
+    if round_trip:
+        yaml.preserve_quotes = True
     yaml.default_flow_style = False
     yaml.representer.sort_base_mapping_type_on_output = False
     yaml.width = 4096
     yaml.indent(mapping=2, sequence=4, offset=2)
     return yaml
+
+
+def yaml_to_string(data) -> str:
+    buf = StringIO()
+    get_yaml_tool().dump(data, buf)
+    return buf.getvalue()
 
 
 def atomic_write(path: str, text: str) -> None:

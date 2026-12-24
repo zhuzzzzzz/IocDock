@@ -34,7 +34,7 @@ CREATE TABLE issue (
     prompt    TEXT NOT NULL DEFAULT '',
     time      TEXT NOT NULL
 );
-CREATE INDEX issue_by_ioc_source ON issue(ioc_id);
+CREATE INDEX issue_by_ioc ON issue(ioc_id);
 CREATE INDEX issue_by_ioc_source ON issue(ioc_id, source);
 PRAGMA user_version = {SCHEMA_VERSION};
 COMMIT;
