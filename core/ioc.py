@@ -18,7 +18,7 @@ from core.exceptions import (
     IocExistsError,
     IocInitError,
     IocNotFoundError,
-    IocPostCommitError,
+    IocPartialSuccessError,
     UncommittedChangesError,
 )
 from core.ioc_config import IocConfig
@@ -390,26 +390,21 @@ class IOC:
 
     @classmethod
     def create(cls, name, force=False):
-        """创建空项目。强制创建时覆盖已有项目，缺登记的目录则就地补登记。"""
+        """创建空项目. force=True 时覆盖同名目录并重新登记项目."""
         check_ioc_name(name)
         ioc = cls(name)
-        with ioc._project_staging_dir() as (presence, staged):
+        with ioc._project_staging_dir() as (presence, staged_path):
             if presence != "absent" and not force:
-                raise ioc._exists_error(presence)
-            repair = presence == "record_lost"
-            ioc._prepare_directory(staged, repair=repair)
-            with ioc._project_install_transaction(staged, presence, in_place=repair):
-                if repair:
-                    ioc._register_missing_record()
-                elif presence != "dir_lost":
-                    ioc._register_new_project()
+                raise IocExistsError(
+                    _PRESENCE_MESSAGES[presence].format(name=ioc.name, path=ioc.dir_path)
+                )
+            ioc._prepare_directory(staged_path)
+            with ioc._project_install_transaction(
+                staged_path, presence, completed=f"IOC {name} 已创建"
+            ):
+                ioc._register_new_project()
                 ioc.record_operation(IssueLevel.INFO, IssueCode.CREATE, f"创建项目 {name}")
         return ioc
-
-    def _exists_error(self, presence):
-        return IocExistsError(
-            _PRESENCE_MESSAGES[presence].format(name=self.name, path=self.dir_path)
-        )
 
     def _register_new_project(self):
         manager = self.state_manager
@@ -434,15 +429,17 @@ class IOC:
         with tempfile.TemporaryDirectory(
             prefix=".ioc-", dir=settings.IOC_REPOSITORY_HOME
         ) as tmp:
-            staged = Path(tmp) / "new"
-            staged.mkdir()
-            yield self.presence, staged
+            staged_path = Path(tmp) / "new"
+            staged_path.mkdir()
+            yield self.presence, staged_path
 
     @contextmanager
-    def _project_install_transaction(self, staged, expected_presence, *, in_place=False):
+    def _project_install_transaction(
+        self, staged_path, expected_presence, *, completed, in_place=False
+    ):
         """在数据库写事务中复查目标、更新登记并安装暂存文件。提交失败时撤销文件变更。"""
         # 备份留在临时目录之外，回滚失败时仍可手工恢复。
-        previous = staged.parent.with_name(staged.parent.name + ".previous")
+        previous = staged_path.parent.with_name(staged_path.parent.name + ".previous")
         target = Path(self.dir_path)
         rollback = ExitStack()
         try:
@@ -457,19 +454,23 @@ class IOC:
                 if presence != expected_presence:
                     if presence == "absent":
                         raise IocNotFoundError(self.name)
-                    raise self._exists_error(presence)
+                    raise IocExistsError(
+                        _PRESENCE_MESSAGES[presence].format(
+                            name=self.name, path=self.dir_path
+                        )
+                    )
 
                 rollback.callback(setattr, self, "state_data", self.state_data)
                 yield
 
                 if in_place:
-                    self._install_updates(staged, previous, rollback)
+                    self._install_updates(staged_path, previous, rollback)
                 else:
                     if presence in ("intact", "record_lost"):
                         target.rename(previous)
                         rollback.callback(previous.rename, target)
-                    staged.rename(target)
-                    rollback.callback(target.rename, staged)
+                    staged_path.rename(target)
+                    rollback.callback(target.rename, staged_path)
         except BaseException as error:
             with preserve_error(error, f"回滚项目 {self.name}，备份位置 {previous}"):
                 rollback.close()
@@ -480,31 +481,31 @@ class IOC:
             elif previous.exists():
                 previous.unlink()
         except OSError as exc:
-            raise IocPostCommitError(
-                f"IOC {self.name} 已更新，清理旧备份 {previous} 失败: {exc}"
+            raise IocPartialSuccessError(
+                completed, f"清理旧备份 {previous}", exc
             ) from exc
 
-    def _prepare_directory(self, staged, *, repair=False):
+    def _prepare_directory(self, staged_path, *, repair=False):
         """新建完整骨架，或仅准备已有项目缺失的部分。"""
         if not repair or not os.path.isdir(self.src_path):
-            (staged / "src").mkdir()
-            (staged / "src" / ".gitkeep").touch()
+            (staged_path / "src").mkdir()
+            (staged_path / "src" / ".gitkeep").touch()
         if not repair or not self.repository.is_initialized():
-            repository = VersionedDirectory(staged)
+            repository = VersionedDirectory(staged_path)
             repository.init()
             return repository
 
-    def _install_updates(self, staged, previous, rollback):
+    def _install_updates(self, staged_path, previous, rollback):
         """只补入缺失的目录和已暂存的配置，保留现有源文件和 Git 历史。"""
         for name in ("src", ".git"):
             target = Path(self.dir_path, name)
             if target.is_symlink():
                 raise ValueError(f"项目结构包含符号链接: {target}")
-            if not target.is_dir() and (staged / name).is_dir():
-                (staged / name).rename(target)
-                rollback.callback(target.rename, staged / name)
+            if not target.is_dir() and (staged_path / name).is_dir():
+                (staged_path / name).rename(target)
+                rollback.callback(target.rename, staged_path / name)
 
-        config = staged / settings.CONFIG_FILE_NAME
+        config = staged_path / settings.CONFIG_FILE_NAME
         if config.exists():
             target = Path(self.config_path)
             if target.is_symlink():
@@ -618,23 +619,24 @@ class IOC:
         self.name = new_name
         self._bind_paths()
         message = f"{old_name} → {new_name}"
+        completed = f"IOC {old_name} 已重命名为 {new_name}"
+        step = f"读取配置 {self.config_path}"
         try:
             if os.path.lexists(self.config_path):
                 self.config.load(raise_on_error=True)
+                step = f"同步 {self.config_path} 中的 basic.name"
                 self._repair_config_name()
         except (OSError, ValueError, sqlite3.Error) as exc:
-            error = IocPostCommitError(
-                f"IOC {old_name} 已重命名为 {new_name}，配置名称同步未完成: {exc}"
-            )
+            if isinstance(exc, sqlite3.Error):
+                step = "写入配置名称修复记录"
+            error = IocPartialSuccessError(completed, step, exc)
             with preserve_error(error, "记录重命名结果"):
                 self.record_operation(IssueLevel.WARNING, IssueCode.RENAME, str(error))
             raise error from exc
         try:
             self.record_operation(IssueLevel.INFO, IssueCode.RENAME, message)
         except sqlite3.Error as exc:
-            raise IocPostCommitError(
-                f"IOC {old_name} 已重命名为 {new_name}，写入操作记录失败: {exc}"
-            ) from exc
+            raise IocPartialSuccessError(completed, "写入重命名操作记录", exc) from exc
         return self
 
     @classmethod
@@ -648,18 +650,24 @@ class IOC:
         if os.path.lexists(src.config_path):
             src.config, _ = cls._validate_config_file(src.config_path)
         dest = cls(dest_name)
-        with dest._project_staging_dir() as (presence, staged):
+        with dest._project_staging_dir() as (presence, staged_path):
             if presence != "absent" and not force:
-                raise dest._exists_error(presence)
-            repository = dest._prepare_directory(staged)
+                raise IocExistsError(
+                    _PRESENCE_MESSAGES[presence].format(name=dest.name, path=dest.dir_path)
+                )
+            repository = dest._prepare_directory(staged_path)
             for filename in src._source_names():
-                shutil.copy2(os.path.join(src.src_path, filename), staged / "src" / filename)
+                shutil.copy2(
+                    os.path.join(src.src_path, filename), staged_path / "src" / filename
+                )
             if src.config.is_valid:
                 data = src.config.data.model_dump()
                 data["basic"]["name"] = dest_name
-                atomic_write(staged / settings.CONFIG_FILE_NAME, yaml_to_string(data))
+                atomic_write(staged_path / settings.CONFIG_FILE_NAME, yaml_to_string(data))
             repository.commit(f"copy from {src_name}")
-            with dest._project_install_transaction(staged, presence):
+            with dest._project_install_transaction(
+                staged_path, presence, completed=f"IOC {src_name} 已复制为 {dest_name}"
+            ):
                 dest._register_new_project()
                 dest.record_operation(IssueLevel.INFO, IssueCode.COPY, f"复制自 {src_name}")
         return dest
@@ -800,14 +808,17 @@ class IOC:
         if os.path.islink(self.config_path):
             raise ValueError(f"不支持写入符号链接: {self.config_path}")
         action = "应用" if apply else "更新"
-        with self._project_staging_dir() as (presence, staged):
+        completed = f"IOC {self.name} 的配置已{action}"
+        with self._project_staging_dir() as (presence, staged_path):
             existing = presence in ("intact", "record_lost")
             if apply:
-                self._prepare_directory(staged, repair=existing)
+                self._prepare_directory(staged_path, repair=existing)
             elif presence != "intact":
                 raise IocNotFoundError(f"项目尚未登记或目录已丢失: {self.name}")
-            atomic_write(staged / settings.CONFIG_FILE_NAME, text)
-            with self._project_install_transaction(staged, presence, in_place=existing):
+            atomic_write(staged_path / settings.CONFIG_FILE_NAME, text)
+            with self._project_install_transaction(
+                staged_path, presence, completed=completed, in_place=existing
+            ):
                 if presence == "record_lost":
                     self._register_missing_record()
                 elif presence == "absent":
@@ -818,7 +829,9 @@ class IOC:
         try:
             self.config.load(raise_on_error=True)
         except (OSError, IocConfigError) as exc:
-            raise IocPostCommitError(f"配置已{action}，重新读取失败: {exc}") from exc
+            raise IocPartialSuccessError(
+                completed, f"重新读取配置 {self.config_path}", exc
+            ) from exc
         print(f"配置已{action}: {self.config_path}")
 
     def config_show(self):

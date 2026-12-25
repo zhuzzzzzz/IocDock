@@ -22,8 +22,15 @@ class IocConfigError(ValueError):
         super().__init__(f"配置文件 {path} 无效: {detail}")
 
 
-class IocPostCommitError(IocError):
-    """项目变更已提交，只有后续处理失败。调用方不应直接重试整个操作。"""
+class IocPartialSuccessError(IocError):
+    """主要操作已生效, 指明失败的后续步骤及原因. 不应直接重试整个操作."""
+
+    def __init__(self, completed, failed_step, cause):
+        self.completed = completed
+        self.failed_step = failed_step
+        self.reason = str(cause) or type(cause).__name__
+        detail = self.reason.replace("\n", "\n          ")
+        super().__init__(f"{completed}\n  - 失败步骤: {failed_step}\n    原因: {detail}")
 
 
 class VersionedDirectoryError(Exception):

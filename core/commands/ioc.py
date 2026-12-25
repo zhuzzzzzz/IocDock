@@ -2,7 +2,7 @@ import re
 import sqlite3
 import subprocess
 
-from core.exceptions import IocError, IocPostCommitError, VersionedDirectoryError
+from core.exceptions import IocError, IocPartialSuccessError, VersionedDirectoryError
 
 
 # 单项命令只处理预期错误，其他异常交给 dispatch 保留完整调用栈。
@@ -17,13 +17,13 @@ class IocCommands:
 
     @staticmethod
     def _print_error(label, error):
-        """已提交的操作明确提示后续失败，避免用户误以为可以直接重试。"""
-        if isinstance(error, IocPostCommitError):
-            label = "后续处理失败"
+        """列出已生效的操作, 失败步骤及处理异常时出现的其他问题."""
+        if isinstance(error, IocPartialSuccessError):
+            label = "部分成功"
         print(f"{label}: {str(error) or type(error).__name__}")
         while error is not None:
             for note in getattr(error, "__notes__", ()):
-                print(f"  {note}")
+                print(f"  - {note}")
             error = error.__cause__
 
     @staticmethod
@@ -35,8 +35,8 @@ class IocCommands:
         print(f"\n{summary}")
         if failed:
             print(f"失败的 IOC: {', '.join(failed)}")
-        if partial:
-            print(f"已生效但后续处理失败的 IOC: {', '.join(partial)}")
+        for error in partial:
+            IocCommands._print_error("部分成功", error)
 
     @staticmethod
     def _batch_exec(args_names, action, label, **kwargs):
@@ -53,9 +53,9 @@ class IocCommands:
                 action(name, **kwargs)
                 print(f"IOC {name} {label}成功")
                 success += 1
-            except IocPostCommitError as e:
-                IocCommands._print_error(label, e)
-                partial.append(name)
+            except IocPartialSuccessError as e:
+                print(f"IOC {name} {label}部分成功")
+                partial.append(e)
             except Exception as e:
                 IocCommands._print_error(f"IOC {name} {label}失败", e)
                 failed.append(name)
@@ -343,7 +343,7 @@ COMMANDS = {
                 "_handler": IocCommands.create_project,
                 "_args": [
                     (["name"], dict(nargs="+", help="IOC 项目名称")), # fmt: skip
-                    (["--force", "-f"], dict(action="store_true", help="覆盖已登记项目及其 Git 历史，未登记目录则补登记")), # fmt: skip
+                    (["--force", "-f"], dict(action="store_true", help="覆盖同名目录及其 Git 历史并重新登记项目, 包括未登记的目录")), # fmt: skip
                 ],
             },
             "copy": {
