@@ -227,9 +227,9 @@ def _construct_basic(name, description=""):
     )
 
 
-def _construct_build(name, type):
-    type = type.strip().lower()
-    if type == "ramper":
+def _construct_build(name, template_type):
+    template_type = template_type.strip().lower()
+    if template_type == "ramper":
         return _Build(
             modules=["autosave", "caputlog", "status-ioc", "status-os"],
             db_load=[_DbLoadItem(file="ramper.db", macros={"name": name})],
@@ -245,7 +245,7 @@ def _construct_build(name, type):
                 caputlog_json=False,
             ),
         )
-    elif type == "stream":
+    elif template_type == "stream":
         return _Build(
             modules=[],
             db_load=[],
@@ -261,7 +261,7 @@ def _construct_build(name, type):
                 caputlog_json=False,
             ),
         )
-    elif type == "modbus":
+    elif template_type == "modbus":
         return _Build(
             modules=[],
             db_load=[],
@@ -306,33 +306,33 @@ def _construct_deploy(labels={}):
     )
 
 
-def new_config(name, type=None):
-    if not isinstance(type, str):
-        type = ""
+def new_config(name, template_type=None):
+    if not isinstance(template_type, str):
+        template_type = ""
     else:
-        type = type.strip().lower()
-    if type == "ramper":
+        template_type = template_type.strip().lower()
+    if template_type == "ramper":
         return IocConfigSchema(
             basic=_construct_basic(name=name, description="An example IOC that implements a ramp generator."), # fmt: skip
-            build=_construct_build(name=name, type="ramper"),
+            build=_construct_build(name=name, template_type="ramper"),
             deploy=_construct_deploy(),
         )
-    if type == "modbus":
+    if template_type == "modbus":
         return IocConfigSchema(
             basic=_construct_basic(name=name, description="An example IOC for modbus device."),
-            build=_construct_build(name=name, type="modbus"),
+            build=_construct_build(name=name, template_type="modbus"),
             deploy=_construct_deploy(),
         )
-    elif type == "stream":
+    elif template_type == "stream":
         return IocConfigSchema(
             basic=_construct_basic(name=name, description="An example IOC for stream device."),
-            build=_construct_build(name=name, type="stream"),
+            build=_construct_build(name=name, template_type="stream"),
             deploy=_construct_deploy(),
         )
     else:
         return IocConfigSchema(
             basic=_construct_basic(name=name),
-            build=_construct_build(name=name, type=type),
+            build=_construct_build(name=name, template_type=template_type),
             deploy=_construct_deploy(),
         )
 

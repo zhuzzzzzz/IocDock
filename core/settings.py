@@ -6,6 +6,9 @@ REPOSITORY_DIR = USER_HOME + "/repository"
 
 IOC_REPOSITORY_HOME = REPOSITORY_DIR + "/ioc"
 
+# 等待本次操作所需的全部 IOC 项目锁的最长秒数。
+PROJECT_LOCK_TIMEOUT = 10
+
 # IOC 名称以字母开头，后面至少有一个字母或数字。
 IOC_NAME_PATTERN = r"^[a-zA-Z][a-zA-Z0-9]+$"
 MAX_NAME_LENGTH = 40

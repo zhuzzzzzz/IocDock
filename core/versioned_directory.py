@@ -795,7 +795,7 @@ class VersionedDirectory:
             )
         except BaseException as error:
             with preserve_error(error, f"清理未完成的 Git 仓库 {git_dir}"):
-                if os.path.isdir(git_dir):
+                if self.is_initialized():
                     shutil.rmtree(git_dir)
             with preserve_error(error, f"从 {moved} 恢复原 Git 仓库"):
                 os.rename(moved, git_dir)

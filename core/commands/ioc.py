@@ -39,8 +39,8 @@ class IocCommands:
             IocCommands._print_error("部分成功", error)
 
     @staticmethod
-    def _batch_exec(args_names, action, label, **kwargs):
-        """共用: 对 args.name 里的每个名字执行 action, 收集成功/失败.
+    def _batch_exec(names, action, label, **kwargs):
+        """对 names 中的每个 IOC 执行 action，汇总执行结果。
 
         action: callable(name, **kwargs) -> 无异常 = 成功
         label: 打印时的操作名 (如 "模板创建", "项目创建")
@@ -48,7 +48,7 @@ class IocCommands:
         success = 0
         failed = []
         partial = []
-        for name in args_names:
+        for name in names:
             try:
                 action(name, **kwargs)
                 print(f"IOC {name} {label}成功")
@@ -59,7 +59,7 @@ class IocCommands:
             except Exception as e:
                 IocCommands._print_error(f"IOC {name} {label}失败", e)
                 failed.append(name)
-        IocCommands._batch_report(args_names, success, failed, partial)
+        IocCommands._batch_report(names, success, failed, partial)
         return not failed and not partial
 
     # --- create 组 ---
@@ -70,19 +70,20 @@ class IocCommands:
         from core.ioc_config import IocConfig
         from core.ioc import check_ioc_name
 
-        for n in args.name:
-            check_ioc_name(n)
-            path = os.path.join(os.getcwd(), f"{n}.yaml")
+        success = True
+        for name in args.name:
             try:
-                IocConfig.create_template(path, args.type, name=n)
-                print(f"生成文件: {path}")
+                check_ioc_name(name)
+                path = os.path.join(os.getcwd(), f"{name}.yaml")
+                replaced = IocConfig.create_template(path, args.type, name, force=args.force)
             except FileExistsError:
-                if args.force:
-                    os.remove(path)
-                    IocConfig.create_template(path, args.type, name=n)
-                    print(f"覆盖文件: {path}")
-                else:
-                    print(f"跳过(文件已存在): {path}")
+                print(f"跳过(文件已存在): {path}")
+            except _COMMAND_ERRORS as e:
+                IocCommands._print_error(f"生成 {name} 模板失败", e)
+                success = False
+            else:
+                print(f"{'覆盖' if replaced else '生成'}文件: {path}")
+        return success
 
     @staticmethod
     def create_project(args):
@@ -129,14 +130,15 @@ class IocCommands:
     @staticmethod
     def list(args):
         from core.ioc import IOC
+        from core.ioc_schema import IocStatus
 
         try:
             if not (args.filter or args.list_from or args.panel or args.description):
-                print(" ".join(IOC.list_all_iocs()))
+                print(" ".join(IOC.list_repository("ioc")))
                 return
             projects = IOC.query(
                 filters=args.filter, regex=args.regex_match, list_from=args.list_from,
-                load_config=args.panel or args.description,
+                load_config=args.panel or args.description, load_state=args.panel,
             )
         except _COMMAND_ERRORS as e:
             IocCommands._print_error("查询失败", e)
@@ -155,7 +157,9 @@ class IocCommands:
                 state = ioc.state_data
                 rows.append([
                     ioc.name, basic.host if basic else "", description,
-                    state.status.value, state.status_message, state.checked_at,
+                    state.status.value if state else IocStatus.UNKNOWN.value,
+                    state.status_message if state else "未登记",
+                    state.checked_at if state else None,
                 ])
             else:
                 rows.append([ioc.name, description])
@@ -170,7 +174,7 @@ class IocCommands:
         if args.regex_match:
             try:
                 patterns = [re.compile(name) for name in names]
-                names = [n for n in IOC.list_all_iocs() if any(p.search(n) for p in patterns)]
+                names = [n for n in IOC.list_repository("ioc") if any(p.search(n) for p in patterns)]
             except _COMMAND_ERRORS as e:
                 IocCommands._print_error("筛选项目失败", e)
                 return False
@@ -190,7 +194,9 @@ class IocCommands:
         from core.ioc import IOC
 
         try:
-            IOC(args.name).config_edit()
+            project = IOC(args.name)
+            project.config_edit()
+            print(f"配置已更新: {project.config_path}")
         except _COMMAND_ERRORS as e:
             IocCommands._print_error("编辑失败", e)
             return False
@@ -200,8 +206,8 @@ class IocCommands:
         from core.ioc import IOC
 
         try:
-            ioc_name = IOC._resolve_ioc_name_from_config(args.path)
-            IOC(ioc_name).config_update(args.path)
+            project = IOC.import_config(args.path)
+            print(f"配置已更新: {project.config_path}")
         except _COMMAND_ERRORS as e:
             IocCommands._print_error("更新失败", e)
             return False
@@ -211,8 +217,8 @@ class IocCommands:
         from core.ioc import IOC
 
         try:
-            ioc_name = IOC._resolve_ioc_name_from_config(args.path)
-            IOC(ioc_name).config_apply(args.path)
+            project = IOC.import_config(args.path, apply=True)
+            print(f"配置已应用: {project.config_path}")
         except _COMMAND_ERRORS as e:
             IocCommands._print_error("应用失败", e)
             return False
@@ -271,12 +277,23 @@ class IocCommands:
     @staticmethod
     def project_src_history(args):
         from core.ioc import IOC
+        from core.versioned_directory import DEFAULT_HISTORY_LIMIT
 
         try:
-            IOC(args.name).src_history(limit=args.limit)
+            limit = DEFAULT_HISTORY_LIMIT if args.limit is None else args.limit
+            if limit < 1:
+                raise ValueError("历史版本数量必须大于 0")
+            commits = IOC(args.name).src_history(limit=limit + 1)
         except _COMMAND_ERRORS as e:
             IocCommands._print_error("查看历史失败", e)
             return False
+        if not commits:
+            print("No commits yet.")
+            return
+        for entry in commits[:limit]:
+            print(f"{entry['time']:%Y-%m-%d %H:%M:%S}  {entry['id'][:8]}  {entry['message']}")
+        if len(commits) > limit:
+            print(f"... older commits not shown (the newest {limit} are listed)")
 
     @staticmethod
     def project_src_diff(args):
@@ -375,7 +392,7 @@ COMMANDS = {
             ],
         },
         "list": {
-            "_help": "列出符合条件的 IOC 项目",
+            "_help": "列出本地仓库中符合条件的 IOC 项目",
             "_aliases": ["ls"],
             "_handler": IocCommands.list,
             "_args": [
@@ -411,7 +428,7 @@ COMMANDS = {
                 ],
             },
             "apply": {
-                "_help": "应用 IOC 项目配置文件，按需创建项目目录和 Git 仓库",
+                "_help": "应用配置，项目不存在时新建，已有项目仅更新配置文件",
                 "_handler": IocCommands.project_config_apply,
                 "_args": [
                     (["path"], dict(help="要应用的 IOC 项目配置文件路径")), # fmt: skip

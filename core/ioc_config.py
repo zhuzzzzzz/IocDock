@@ -66,11 +66,14 @@ class IocConfig:
         )
 
     @staticmethod
-    def create_template(path, type, name):
-        """按 IOC 类型创建默认 YAML 模板, 目标文件已存在时抛出 FileExistsError."""
-        if os.path.isfile(path):
+    def create_template(path, template_type, name, *, force=False):
+        """原子写入 YAML 模板，返回是否覆盖了原文件。默认拒绝覆盖。"""
+        exists = os.path.lexists(path)
+        if exists and not force:
             raise FileExistsError(path)
-        atomic_write(path, yaml_to_string(new_config(name, type=type).model_dump()))
+        config = new_config(name, template_type=template_type)
+        atomic_write(path, yaml_to_string(config.model_dump()))
+        return exists
 
     def load(self, *, raise_on_error=False):
         """加载并校验配置，成功返回原文。巡检只记录问题，严格模式同时抛出异常。"""
@@ -156,7 +159,7 @@ class IocConfig:
             ]
             original, document = self._read_document(yaml)
             current = self._validate(document, source=IssueSource.CHECK)
-            if self._data != current:
+            if self.data != current:
                 self._data = current
 
             for field, value in changes.items():
