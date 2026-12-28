@@ -238,7 +238,7 @@ class IocStateManager:
     # --- 读写操作 ---
 
     def ioc_exists(self, name) -> bool:
-        """判断指定名称的 IOC 是否存在, 忽略名称大小写."""
+        """按名称精确查询登记，大小写冲突由 IOC 在持锁后检查。"""
         with self._txn(False) as conn:
             return (
                 conn.execute("SELECT 1 FROM ioc WHERE name = ?", (name,)).fetchone()

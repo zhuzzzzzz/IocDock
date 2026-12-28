@@ -11,7 +11,7 @@ import pytest
 from core import ioc, settings
 from core.cli_framework import dispatch
 from core.commands import COMMANDS
-from core.ioc import IOC, IocConfig, IocConfigError, IocNotFoundError
+from core.ioc import IOC, IocConfig, IocConfigError, IocExistsError, IocNotFoundError
 from core.ioc_state_manager import IocStateManager
 
 
@@ -53,12 +53,21 @@ def test_apply_creates_new_project_only_once(project):
     assert db_file.read_text() == "original"
 
 
+def test_apply_rejects_case_conflict_before_staging(project, monkeypatch):
+    obj, source = project
+    obj.state_manager.create_ioc("alpha")
+    monkeypatch.setattr(obj, "_staging_dir", lambda: pytest.fail("不应暂存"))
+    with pytest.raises(IocExistsError, match="alpha"):
+        obj.config_apply(source)
+    assert obj.presence == "absent"
+
+
 def test_existing_config_writes_skip_case_checks_and_output(project, monkeypatch, capsys):
     obj, source = project
     IOC.create(obj.name)
     (Path(obj.dir_path).parent / "alpha").touch()
     check = Mock(side_effect=AssertionError("更新配置不应检查名称冲突"))
-    monkeypatch.setattr(IOC, "_find_case_conflict", check)
+    monkeypatch.setattr(IOC, "_check_case_conflict", check)
     obj.config_update(source)
     obj.config_apply(source)
     obj.config_edit("true")

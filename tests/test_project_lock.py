@@ -4,7 +4,7 @@ import multiprocessing
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import Mock, call
+from unittest.mock import Mock
 
 import pytest
 
@@ -36,18 +36,14 @@ def test_init_validates_name_without_accessing_repository_or_database(monkeypatc
     assert not Path(settings.IOC_REPOSITORY_HOME).exists()
 
 
-def test_each_project_name_is_validated_once(monkeypatch):
-    validate = Mock(wraps=ioc.check_ioc_name)
-    monkeypatch.setattr(ioc, "check_ioc_name", validate)
-    obj = IOC.create("Alpha")
-    obj.refresh()
-    assert obj.presence == "intact"
-    validate.assert_called_once_with("Alpha")
-    validate.reset_mock()
-    copied = IOC.copy("Alpha", "Beta")
-    copied.rename("Gamma")
-    assert validate.call_args_list == [call("Alpha"), call("Beta"), call("Gamma")]
-    assert copied.name == "Gamma" and Path(copied.dir_path).name == "Gamma"
+@pytest.mark.parametrize("invalid", [
+    None, "", "A", "1invalid", "bad_name", "../Bad", "Bad\0Name", "A" * (settings.MAX_NAME_LENGTH + 1),
+])
+def test_lock_validates_all_names_before_creating_lock_files(invalid):
+    with pytest.raises(ValueError, match="invalid IOC name"):
+        with IOC._project_lock("Alpha", invalid):
+            pytest.fail("无效名称不应取得项目锁")
+    assert not Path(settings.IOC_REPOSITORY_HOME).exists()
 
 
 def test_missing_directory_policy_on_reentry_and_after_delete():
@@ -102,10 +98,24 @@ def test_waiter_does_not_use_old_lock_after_rename(monkeypatch):
     assert obj.name == "Beta" and obj.presence == "intact"
 
 
+def test_validate_project_path_by_name(tmp_path, monkeypatch):
+    monkeypatch.setattr(ioc, "get_state_manager", lambda: pytest.fail("校验路径无需查询数据库"))
+    root = Path(settings.IOC_REPOSITORY_HOME)
+    assert IOC._validate_project_path("Alpha", allow_missing=True) is False
+    with pytest.raises(IocNotFoundError):
+        IOC._validate_project_path("Alpha")
+    assert not root.exists()
+    (root / "Alpha").mkdir(parents=True)
+    assert IOC._validate_project_path("Alpha") is True
+    for path in (str(tmp_path), "../Bad", "Alpha/src"):
+        with pytest.raises(ValueError, match="invalid IOC name"):
+            IOC._validate_project_path(path, allow_missing=True)
+
+
 def test_record_operation_does_not_access_project_path(monkeypatch):
     obj = IOC.create("Alpha")
     monkeypatch.setattr(
-        obj, "_validate_project_path", lambda **kwargs: pytest.fail("记录操作无需访问项目目录")
+        obj, "_validate_project_path", lambda *args, **kwargs: pytest.fail("记录操作无需访问项目目录")
     )
     obj.record_operation(IssueLevel.INFO, IssueCode.CREATE, "test")
     assert obj.state_data.issues[-1].message == "test"
@@ -140,9 +150,26 @@ def test_rename_never_registers_unregistered_project(force):
     assert Path(obj.src_path).is_dir()
 
 
-def test_name_conflicts_still_block_creation_copy_and_rename():
+def test_case_check_by_name_without_project_or_repository():
+    ioc_state_manager.get_state_manager().create_ioc("Alpha")
+    IOC._check_case_conflict("Alpha")
+    IOC._check_case_conflict("ALPHA", exclude_name="Alpha")
+    with pytest.raises(IocExistsError, match="Alpha"):
+        IOC._check_case_conflict("alpha")
+    assert not Path(settings.IOC_REPOSITORY_HOME).exists()
+
+
+@pytest.mark.parametrize("entry", ["file", "directory", "registration"])
+def test_case_conflicts_block_creation_copy_and_rename_before_staging(entry, monkeypatch):
     obj = IOC.create("Alpha")
-    Path(settings.IOC_REPOSITORY_HOME, "beta").touch()
+    path = Path(settings.IOC_REPOSITORY_HOME, "beta")
+    if entry == "file":
+        path.touch()
+    elif entry == "directory":
+        path.mkdir()
+    else:
+        obj.state_manager.create_ioc("beta")
+    monkeypatch.setattr(IOC, "_staging_dir", lambda self: pytest.fail("不应暂存"))
     for operation in (
         lambda: IOC.create("Beta", force=True),
         lambda: IOC.copy("Alpha", "Beta", force=True),
@@ -154,11 +181,35 @@ def test_name_conflicts_still_block_creation_copy_and_rename():
         assert obj.name == "Alpha" and obj.presence == "intact"
 
 
+@pytest.mark.parametrize("presence", ["intact", "dir_lost", "record_lost"])
+@pytest.mark.parametrize("copy", [False, True])
+def test_existing_target_requires_force_before_staging(presence, copy, monkeypatch):
+    IOC.create("Source")
+    target = IOC("Target")
+    if presence != "dir_lost":
+        Path(target.dir_path).mkdir()
+    if presence != "record_lost":
+        target.state_manager.create_ioc(target.name)
+
+    def create(force):
+        if copy:
+            return IOC.copy("Source", target.name, force=force)
+        return IOC.create(target.name, force=force)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(IOC, "_staging_dir", lambda self: pytest.fail("不应暂存"))
+        with pytest.raises(IocExistsError, match=target.name):
+            create(force=False)
+    assert target.presence == presence
+    assert create(force=True).presence == "intact"
+
+
 def test_symlinks_are_rejected_for_reads_writes_and_targets(tmp_path):
     src = IOC.create("Alpha")
     link = IOC("Alias")
     Path(link.dir_path).symlink_to(tmp_path, target_is_directory=True)
     for operation in (
+        lambda: link.presence,
         link.src_list,
         link.config_show,
         lambda: link.delete(force=True, prune=True),
@@ -176,9 +227,6 @@ def test_symlinks_are_rejected_for_reads_writes_and_targets(tmp_path):
 def test_invalid_targets_rejected_before_lock_files_are_created():
     obj = IOC("Alpha")
     with pytest.raises(ValueError):
-        with IOC._project_lock("Alpha", "../Bad"):
-            pytest.fail("不应允许锁文件路径逃逸")
-    with pytest.raises(ValueError):
         IOC.copy("Alpha", "../Bad")
     with pytest.raises(ValueError):
         obj.rename("../Bad")
@@ -189,6 +237,8 @@ def test_allow_missing_does_not_allow_regular_files():
     path = Path(IOC("Alpha").dir_path)
     path.parent.mkdir()
     path.write_text("keep")
+    with pytest.raises(NotADirectoryError):
+        _ = IOC("Alpha").presence
     with pytest.raises(NotADirectoryError):
         IOC.create("Alpha", force=True)
     assert path.read_text() == "keep"
@@ -322,13 +372,34 @@ def test_waiter_checks_presence_after_first_create(monkeypatch):
     assert obj.presence == "intact"
 
 
-def test_case_only_rename_and_nested_operations():
+def test_case_only_rename_and_nested_operations(monkeypatch):
     obj = IOC.create("Alpha")
-    obj.rename("ALPHA")
+    with monkeypatch.context() as patch:
+        patch.setattr(IOC, "__init__", lambda *args: pytest.fail("重命名无需构造目标实例"))
+        obj.rename("ALPHA")
     assert obj.presence == "intact"
     obj.config_edit("true")
     obj.refresh()
     assert list(IOC.list_repository("ioc")) == ["ALPHA"]
+
+
+def test_case_only_rename_cannot_take_another_registration():
+    obj = IOC.create("Alpha")
+    obj.state_manager.create_ioc("ALPHA")
+    with pytest.raises(IocExistsError, match="ALPHA"):
+        obj.rename("ALPHA", force=True)
+    assert obj.name == "Alpha" and obj.presence == "intact"
+    assert IOC("ALPHA").presence == "dir_lost"
+
+
+def test_refresh_rejects_case_conflict_when_restoring_registration():
+    obj = IOC.create("Alpha")
+    obj.state_manager.delete_ioc(obj.name)
+    obj.state_manager.create_ioc("alpha")
+    with pytest.raises(IocExistsError, match="alpha"):
+        obj.refresh()
+    assert obj.presence == "record_lost"
+    assert IOC("alpha").presence == "dir_lost"
 
 
 def test_writes_reuse_presence_under_project_lock(monkeypatch):
@@ -347,37 +418,73 @@ def test_writes_reuse_presence_under_project_lock(monkeypatch):
         exists.assert_called_once_with(name)
 
 
-def test_presence_is_read_only_inside_write_transaction(monkeypatch):
-    obj = IOC("Alpha")
-    manager = obj.state_manager
+def test_create_checks_presence_under_lock_before_staging(monkeypatch):
+    manager = ioc_state_manager.get_state_manager()
     exists = manager.ioc_exists
     reads = []
 
     def track_read(name):
-        reads.append((name, manager._in_tx))
+        assert any(key[-1] == name.lower() for key in ioc._project_lock_state.held)
+        assert not list(Path(settings.IOC_REPOSITORY_HOME).glob(".ioc-*"))
+        reads.append(name)
         return exists(name)
 
     monkeypatch.setattr(manager, "ioc_exists", track_read)
-    with IOC._project_lock(obj.name), obj._project_staging_dir() as staged_path:
-        assert staged_path.is_dir()
-        assert not reads
-        manager.create_ioc(obj.name)
-        with obj._project_write_transaction(staged_path, completed_message="已写入") as presence:
-            assert presence == "dir_lost"
-    assert reads == [("Alpha", True)]
+    IOC.create("Alpha")
+    assert reads == ["Alpha"]
 
 
-def test_force_does_not_replace_directory_created_during_staging(monkeypatch):
+def test_failed_rollback_leaves_backup_named_after_target(monkeypatch):
+    obj = IOC.create("Alpha")
+    target = Path(obj.dir_path)
+    (target / "original").write_text("keep")
+    rename = Path.rename
+
+    def fail_install_and_restore(path, dest):
+        if dest == target:
+            raise OSError("模拟安装和恢复失败")
+        return rename(path, dest)
+
+    monkeypatch.setattr(Path, "rename", fail_install_and_restore)
+    with pytest.raises(OSError, match="模拟安装和恢复失败"):
+        IOC.create(obj.name, force=True)
+
+    backup, = target.parent.glob(".ioc-Alpha-*.previous")
+    assert (backup / "original").read_text() == "keep"
+
+
+@pytest.mark.parametrize("fail_install", [False, True])
+def test_install_backs_up_directory_present_at_replacement(monkeypatch, fail_install):
+    obj = IOC("Alpha")
+    target = Path(obj.dir_path)
+    prepare_directory = IOC._prepare_directory
+    rename = Path.rename
+
     def prepare(self, staged_path):
-        Path(self.dir_path).mkdir()
-        Path(self.dir_path, "keep").touch()
+        prepare_directory(self, staged_path)
+        target.mkdir()
+        (target / "original").write_text("keep")
+
+    def install(path, dest):
+        if dest == target and path.name == "new":
+            backup, = target.parent.glob(".ioc-Alpha-*.previous")
+            assert (backup / "original").read_text() == "keep"
+            if fail_install:
+                raise OSError("模拟安装失败")
+        return rename(path, dest)
 
     monkeypatch.setattr(IOC, "_prepare_directory", prepare)
-    with pytest.raises(IocExistsError):
-        IOC.create("Alpha", force=True)
-    obj = IOC("Alpha")
-    assert obj.presence == "record_lost"
-    assert Path(obj.dir_path, "keep").is_file()
+    monkeypatch.setattr(Path, "rename", install)
+    if fail_install:
+        with pytest.raises(OSError, match="模拟安装失败"):
+            IOC.create(obj.name, force=True)
+        assert obj.presence == "record_lost"
+        assert (target / "original").read_text() == "keep"
+    else:
+        IOC.create(obj.name, force=True)
+        assert obj.presence == "intact"
+        assert not (target / "original").exists()
+    assert not list(target.parent.glob(".ioc-Alpha-*.previous"))
 
 
 def test_refresh_all_skips_project_deleted_after_scan(monkeypatch):
