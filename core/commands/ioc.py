@@ -2,12 +2,17 @@ import re
 import sqlite3
 import subprocess
 
-from core.exceptions import IocError, IocPartialSuccessError, VersionedDirectoryError
+from core.exceptions import (
+    DatabaseRollbackError,
+    IocError,
+    IocPartialSuccessError,
+    VersionedDirectoryError,
+)
 
 
 # 单项命令只处理预期错误，其他异常交给 dispatch 保留完整调用栈。
 _COMMAND_ERRORS = (
-    IocError, VersionedDirectoryError, OSError, ValueError, sqlite3.Error,
+    IocError, DatabaseRollbackError, VersionedDirectoryError, OSError, ValueError, sqlite3.Error,
     subprocess.CalledProcessError, re.error,
 )
 

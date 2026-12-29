@@ -11,6 +11,7 @@ import pytest
 from core import ioc, settings
 from core.cli_framework import dispatch
 from core.commands import COMMANDS
+from core.exceptions import IocPartialSuccessError
 from core.ioc import IOC, IocConfig, IocConfigError, IocExistsError, IocNotFoundError
 from core.ioc_state_manager import IocStateManager
 
@@ -56,7 +57,7 @@ def test_apply_creates_new_project_only_once(project):
 def test_apply_rejects_case_conflict_before_staging(project, monkeypatch):
     obj, source = project
     obj.state_manager.create_ioc("alpha")
-    monkeypatch.setattr(obj, "_staging_dir", lambda: pytest.fail("不应暂存"))
+    monkeypatch.setattr(ioc.tempfile, "TemporaryDirectory", lambda **kwargs: pytest.fail("不应暂存"))
     with pytest.raises(IocExistsError, match="alpha"):
         obj.config_apply(source)
     assert obj.presence == "absent"
@@ -96,29 +97,123 @@ def test_cli_import_validates_once_and_preserves_yaml(project, monkeypatch, caps
         assert capsys.readouterr().out.strip() == f"配置已{verb}: {obj.config_path}"
 
 
-def test_failed_update_preserves_file_loaded_config_and_state(project, monkeypatch):
+def test_failed_commit_keeps_installed_config_and_backup(project, monkeypatch):
     obj, source = project
     obj.config_apply(source)
     before = source.read_bytes()
-    config, state = obj.config, obj.state_data
-    source.write_text("# changed\n" + source.read_text())
+    backup_dir = Path(obj.dir_path).parent / ".backup"
+    state = obj.state_data
+    IocConfig(path=source).update_fields({"basic.description": "updated"}, raise_on_error=True)
     manager = obj.state_manager
     transaction = manager.transaction
 
     @contextmanager
-    def fail_commit(write=True):
-        with transaction(write=write):
-            yield manager
-            if write:
-                assert Path(obj.config_path).read_bytes() == source.read_bytes()
-                raise sqlite3.OperationalError("模拟提交失败")
+    def fail_commit():
+        assert Path(obj.config_path).read_bytes() == source.read_bytes()
+        backup, = backup_dir.glob(".Alpha.*")
+        assert backup.read_bytes() == before
+        with transaction():
+            yield
+            raise sqlite3.OperationalError("模拟提交失败")
 
-    monkeypatch.setattr(manager, "transaction", fail_commit)
-    with pytest.raises(sqlite3.OperationalError, match="模拟提交失败"):
-        obj.config_update(source)
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "transaction", fail_commit)
+        with pytest.raises(IocPartialSuccessError, match="模拟提交失败") as exc:
+            obj.config_update(source)
+    backup, = backup_dir.iterdir()
+    assert str(backup) in str(exc.value) and backup.read_bytes() == before
+    assert Path(obj.config_path).read_bytes() == source.read_bytes()
+    assert obj.config.path == obj.config_path and obj.config.data.basic.description == "updated"
+    assert obj.state_data is state and obj._read_state() == state
+
+
+def test_apply_new_project_keeps_config_when_registration_fails(project, monkeypatch):
+    obj, source = project
+    error = sqlite3.OperationalError("模拟登记失败")
+    monkeypatch.setattr(obj.state_manager, "create_ioc", Mock(side_effect=error))
+    with pytest.raises(IocPartialSuccessError, match="模拟登记失败"):
+        obj.config_apply(source)
+    assert obj.presence == "record_lost"
+    assert obj.state_data is None and obj.config.is_valid
+    assert Path(obj.config_path).read_bytes() == source.read_bytes()
+
+
+@pytest.mark.parametrize("fail_rollback", [False, True])
+def test_config_install_failure_skips_database(project, monkeypatch, capsys, fail_rollback):
+    obj, source = project
+    obj.config_apply(source)
+    before = source.read_bytes()
+    source.write_text("# updated\n" + source.read_text())
+    backup_dir = Path(obj.dir_path).parent / ".backup"
+    unlink = Path.unlink
+
+    def fail_replace(path, dest):
+        assert dest == Path(obj.config_path)
+        raise PermissionError("模拟替换失败")
+
+    def fail_unlink(path, **kwargs):
+        if path.parent == backup_dir:
+            raise PermissionError("模拟撤销硬链接失败")
+        return unlink(path, **kwargs)
+
+    monkeypatch.setattr(obj.state_manager, "transaction", lambda: pytest.fail("不应开启写事务"))
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    if fail_rollback:
+        monkeypatch.setattr(Path, "unlink", fail_unlink)
+    assert dispatch(COMMANDS, ["ioc", "config", "update", str(source)]) == 1
+    output = capsys.readouterr().out
+    assert "模拟替换失败" in output and "部分成功" not in output
     assert Path(obj.config_path).read_bytes() == before
-    assert obj.state_data is state and obj.config is config
-    assert obj._read_state() == state
+    if fail_rollback:
+        backup, = backup_dir.iterdir()
+        assert backup.read_bytes() == before
+        assert "项目回滚失败" in output and "模拟撤销硬链接失败" in output
+        assert str(backup) in output
+    else:
+        assert not list(backup_dir.iterdir())
+
+
+def test_cli_reports_database_rollback_failure_separately(project, monkeypatch, capsys):
+    obj, source = project
+    obj.config_apply(source)
+    before = source.read_bytes()
+    source.write_text("# updated\n" + source.read_text())
+    manager = obj.state_manager
+
+    def deny_rollback(action, operation, *args):
+        if action == sqlite3.SQLITE_TRANSACTION and operation == "ROLLBACK":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    manager._conn.set_authorizer(deny_rollback)
+    error = sqlite3.OperationalError("模拟记录失败")
+    monkeypatch.setattr(manager, "add_issues", Mock(side_effect=error))
+    assert dispatch(COMMANDS, ["ioc", "config", "update", str(source)]) == 1
+    output = capsys.readouterr().out
+    assert "数据库回滚失败" in output and "项目回滚失败" not in output
+    assert manager.db_path in output and "模拟记录失败" in output
+    backup, = (Path(obj.dir_path).parent / ".backup").iterdir()
+    assert "部分成功" not in output and str(backup) not in output
+    assert backup.read_bytes() == before
+    assert Path(obj.config_path).read_bytes() == source.read_bytes()
+
+
+def test_cleanup_failure_after_commit_remains_partial_success(project, monkeypatch):
+    obj, source = project
+    obj.config_apply(source)
+    source.write_text("# updated\n" + source.read_text())
+    backup_dir = Path(obj.dir_path).parent / ".backup"
+    unlink = Path.unlink
+
+    def fail_cleanup(path, **kwargs):
+        if path.parent == backup_dir:
+            raise PermissionError("模拟清理失败")
+        return unlink(path, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_cleanup)
+    with pytest.raises(IocPartialSuccessError, match="模拟清理失败"):
+        obj.config_update(source)
+    assert Path(obj.config_path).read_bytes() == source.read_bytes()
 
 
 def test_import_rejects_invalid_or_mismatched_config(project):

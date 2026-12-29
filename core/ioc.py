@@ -1,4 +1,3 @@
-import errno
 import fcntl
 import os
 import re
@@ -12,6 +11,7 @@ import tempfile
 import threading
 import time
 from contextlib import ExitStack, contextmanager
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 
@@ -25,6 +25,7 @@ from core.exceptions import (
     IocInitError,
     IocNotFoundError,
     IocPartialSuccessError,
+    IocRollbackError,
     UncommittedChangesError,
 )
 from core.ioc_config import IocConfig
@@ -43,6 +44,8 @@ from core.utils import atomic_write, get_now_str, preserve_error, yaml_to_string
 from core.versioned_directory import DirectoryState, VersionedDirectory
 
 NAME_PATTERN = re.compile(settings.IOC_NAME_PATTERN)
+_STAGING_PREFIX = ".ioc-"
+_DATABASE_WRITE_ERRORS = (sqlite3.Error, IocInitError, RuntimeError, OSError, KeyError, ValueError)
 
 
 def check_ioc_name(name):
@@ -113,7 +116,7 @@ class IOC:
     @property
     def presence(self):
         """根据登记和目录是否存在，返回 intact、dir_lost、record_lost 或 absent。"""
-        has_dir = self._validate_project_path(self.name, allow_missing=True)
+        has_dir = self._check_project_dir(self.name, allow_missing=True)
         registered = self.state_manager.ioc_exists(self.name)
         if registered:
             return "intact" if has_dir else "dir_lost"
@@ -143,8 +146,8 @@ class IOC:
                 directory = os.open(lock_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 stack.callback(os.close, directory)
                 flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
-                # 复制和重命名按相同顺序加锁，避免 A → B 与 B → A 互相等待。
                 for _, _, lock_name in sorted(pending):
+                # 复制和重命名按相同顺序加锁，避免 A → B 与 B → A 互相等待。
                     fd = os.open(f"{lock_name}.lock", flags, 0o600, dir_fd=directory)
                     stack.callback(os.close, fd)
                     while True:
@@ -196,7 +199,7 @@ class IOC:
             return ScanFlag.OTHER, "普通文件"
         if not stat.S_ISDIR(mode):
             return ScanFlag.OTHER, "特殊文件"
-        if path.name == ".locks" or path.name.startswith(".ioc-"):
+        if path.name in (".locks", ".backup") or path.name.startswith(_STAGING_PREFIX):
             return ScanFlag.OTHER, "系统内部目录"
         try:
             check_ioc_name(path.name)
@@ -282,7 +285,7 @@ class IOC:
                 else:
                     values.update(status=IocStatus.UNKNOWN.value, status_message="未登记")
             if load_config:
-                cls._validate_project_path(name, allow_missing=True)
+                cls._check_project_dir(name, allow_missing=True)
                 ioc.config.load()
                 if ioc.config.is_valid:
                     data = ioc.config.data.model_dump()
@@ -311,10 +314,11 @@ class IOC:
         return False
 
     @classmethod
-    def _validate_project_path(cls, name, *, allow_missing=False) -> bool:
-        """按 IOC 名称校验仓库内的项目目录，返回目录是否存在。
+    def _check_project_dir(cls, name, *, allow_missing=False) -> bool:
+        """按 IOC 名称检查正式项目目录是否存在。
 
-        allow_missing=True 时目录缺失返回 False，已有路径必须是真实目录。
+        目录缺失时默认抛出 IocNotFoundError，allow_missing=True 时返回 False。
+        已有路径必须是真实目录，拒绝符号链接。
         此处不检查数据库登记、配置文件或 Git 仓库。
         """
         check_ioc_name(name)
@@ -548,12 +552,23 @@ class IOC:
                     _PRESENCE_MESSAGES[presence].format(name=name, path=ioc.dir_path)
                 )
             cls._check_case_conflict(name)
-
-            with ioc._staging_dir() as staged_path:
+            with tempfile.TemporaryDirectory(
+                prefix=_STAGING_PREFIX, dir=settings.IOC_REPOSITORY_HOME
+            ) as tmp:
+                staged_path = Path(tmp)
                 ioc._prepare_directory(staged_path)
-                with ioc._apply_staged_changes(staged_path, completed_message=f"IOC {name} 已创建"):
+                backup_path = ioc._apply_staged_changes(staged_path)
+
+            completed = f"IOC {name} 的项目目录已创建: {ioc.dir_path}"
+            try:
+                with ioc.state_manager.transaction():
                     ioc._register_new_project(presence)
                     ioc.record_operation(IssueLevel.INFO, IssueCode.CREATE, f"创建项目 {name}")
+            except _DATABASE_WRITE_ERRORS as exc:
+                raise IocPartialSuccessError(
+                    completed, "更新数据库", exc, backup_path=backup_path
+                ) from exc
+            ioc._cleanup_backup(backup_path, completed)
         return ioc
 
     def _register_new_project(self, presence):
@@ -570,51 +585,66 @@ class IOC:
             reason = str(exc) or type(exc).__name__
             raise IocInitError(f"无法登记 IOC {self.name}: {reason}") from exc
 
-    @contextmanager
-    def _staging_dir(self):
-        """在数据库写事务外提供暂存目录，退出时自动清理。"""
-        with tempfile.TemporaryDirectory(
-            prefix=f".ioc-{self.name}-", dir=settings.IOC_REPOSITORY_HOME
-        ) as tmp:
-            staged_path = Path(tmp) / "new"
-            staged_path.mkdir()
-            yield staged_path
+    def _backup_path(self):
+        """按需创建仓库备份目录，避开同一秒内遗留的备份。"""
+        directory = Path(self.dir_path).parent / ".backup"
+        directory.mkdir(exist_ok=True)
+        if directory.is_symlink():
+            raise ValueError(f"备份目录不能是符号链接: {directory}")
+        name = f".{self.name}.{datetime.now():%Y%m%d-%H%M%S}"
+        path = directory / name
+        number = 1
+        while os.path.lexists(path):
+            number += 1
+            path = directory / f"{name}-{number}"
+        return path
 
-    @contextmanager
-    def _apply_staged_changes(
-        self,
-        staged_path,
-        *,
-        completed_message,
-        update_in_place=False,
-    ):
-        """在数据库事务内用暂存内容替换目标项目目录或配置文件，提交失败时撤销变更。"""
-        # 备份留在临时目录之外，回滚失败时仍可手工恢复。
-        backup_path = staged_path.parent.with_name(staged_path.parent.name + ".previous")
-        target = Path(self.dir_path)
-        rollback = ExitStack()
+    def _apply_staged_changes(self, staged_path, *, config_only=False):
+        """安装目录或配置。仅安装失败时回滚，成功后返回旧内容的备份路径。"""
+        backup_path = None
+        if config_only:
+            target = Path(self.config_path)
+            if target.is_symlink():
+                raise ValueError(f"不支持写入符号链接: {target}")
+            staged_path = staged_path / settings.CONFIG_FILE_NAME
+            staged_path.chmod(0o664)
+            if target.exists():
+                # 硬链接保留旧内容，原配置在原子替换前始终可读。
+                backup_path = self._backup_path()
+                os.link(target, backup_path)
+        else:
+            target = Path(self.dir_path)
+            staged_path.chmod(0o775)
+            if self._check_project_dir(self.name, allow_missing=True):
+                backup_path = self._backup_path()
+                target.rename(backup_path)
+
         try:
-            with self.state_manager.transaction():
-                rollback.callback(setattr, self, "_state_data", self._state_data)
-                yield
-
-                if update_in_place:
-                    self._install_config(staged_path, backup_path, rollback)
-                else:
-                    if self._validate_project_path(self.name, allow_missing=True):
-                        target.rename(backup_path)
-                        rollback.callback(backup_path.rename, target)
-                    try:
-                        staged_path.rename(target)
-                    except OSError as exc:
-                        if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
-                            raise IocExistsError(f"目标目录已存在: {target}") from exc
-                        raise
-                    rollback.callback(target.rename, staged_path)
+            if config_only:
+                staged_path.replace(target)
+            else:
+                staged_path.rename(target)
         except BaseException as error:
-            with preserve_error(error, f"回滚项目 {self.name}，备份位置 {backup_path}"):
-                rollback.close()
+            if backup_path is None:
+                raise
+            try:
+                if config_only:
+                    # 替换失败时原配置仍在原处，只需撤销硬链接。
+                    backup_path.unlink()
+                else:
+                    backup_path.rename(target)
+            except Exception as rollback_error:
+                raise IocRollbackError(
+                    f"IOC {self.name}", error, rollback_error, backup_path=backup_path
+                ) from rollback_error
             raise
+        return backup_path
+
+    @staticmethod
+    def _cleanup_backup(backup_path, completed_message):
+        """仅在数据库事务提交后清理本次备份。"""
+        if backup_path is None:
+            return
         try:
             if backup_path.is_dir():
                 shutil.rmtree(backup_path)
@@ -632,28 +662,6 @@ class IOC:
         repository = VersionedDirectory(target_path)
         repository.init()
         return repository
-
-    def _install_config(self, staged_path, backup_path, rollback):
-        """仅替换配置文件，事务失败时恢复原配置。"""
-        config = staged_path / settings.CONFIG_FILE_NAME
-        target = Path(self.config_path)
-        if target.is_symlink():
-            raise ValueError(f"不支持写入符号链接: {target}")
-        if not target.exists():
-            config.replace(target)
-            rollback.callback(target.unlink, missing_ok=True)
-            return
-
-        # 硬链接保留旧内容，替换配置时不会出现原路径短暂消失的窗口。
-        config.chmod(target.stat().st_mode & 0o777)
-        os.link(target, backup_path)
-        try:
-            config.replace(target)
-        except BaseException as error:
-            with preserve_error(error, f"清理配置备份 {backup_path}"):
-                backup_path.unlink()
-            raise
-        rollback.callback(backup_path.replace, target)
 
     def delete(self, force=False, prune=False):
         """删除 IOC.
@@ -714,8 +722,8 @@ class IOC:
         with self._project_lock(self.name, new_name) as old_name:
             self._check_locked_name(old_name)
             old_dir, new_dir = self.dir_path, self._ioc_dir(new_name)
-            has_source = self._validate_project_path(old_name, allow_missing=force)
-            has_target = self._validate_project_path(new_name, allow_missing=True)
+            has_source = self._check_project_dir(old_name, allow_missing=force)
+            has_target = self._check_project_dir(new_name, allow_missing=True)
             self._require_registration()
             if new_name == self.name:
                 return self
@@ -736,8 +744,12 @@ class IOC:
                     manager.update_ioc(self.name, name=new_name)
             except BaseException as error:
                 if moved:
-                    with preserve_error(error, f"将 {new_dir} 恢复为 {old_dir}"):
+                    try:
                         os.rename(new_dir, old_dir)
+                    except OSError as rollback_error:
+                        raise IocRollbackError(
+                            f"重命名 {old_dir} → {new_dir}", error, rollback_error
+                        ) from rollback_error
                 raise
             self._name = new_name
             self._state_data = _STATE_UNLOADED
@@ -781,7 +793,10 @@ class IOC:
             filenames = src._source_names()
             if os.path.lexists(src.config_path):
                 src.config.load(raise_on_error=True)
-            with dest._staging_dir() as staged_path:
+            with tempfile.TemporaryDirectory(
+                prefix=_STAGING_PREFIX, dir=settings.IOC_REPOSITORY_HOME
+            ) as tmp:
+                staged_path = Path(tmp)
                 repository = dest._prepare_directory(staged_path)
                 for filename in filenames:
                     shutil.copy2(
@@ -792,17 +807,24 @@ class IOC:
                     data["basic"]["name"] = dest_name
                     atomic_write(staged_path / settings.CONFIG_FILE_NAME, yaml_to_string(data))
                 repository.commit(f"copy from {src_name}")
-                with dest._apply_staged_changes(
-                    staged_path, completed_message=f"IOC {src_name} 已复制为 {dest_name}"
-                ):
+                backup_path = dest._apply_staged_changes(staged_path)
+
+            completed = f"IOC {src_name} 已复制到 {dest.dir_path}"
+            try:
+                with dest.state_manager.transaction():
                     dest._register_new_project(presence)
                     dest.record_operation(IssueLevel.INFO, IssueCode.COPY, f"复制自 {src_name}")
+            except _DATABASE_WRITE_ERRORS as exc:
+                raise IocPartialSuccessError(
+                    completed, "更新数据库", exc, backup_path=backup_path
+                ) from exc
+            dest._cleanup_backup(backup_path, completed)
             return dest
 
     # --- 源文件管理 --------------------------------------------------------------
 
     def _require_src(self):
-        self._validate_project_path(self.name)
+        self._check_project_dir(self.name)
         if os.path.islink(self.src_path) or not os.path.isdir(self.src_path):
             raise NotADirectoryError(f"源文件目录不可用: {self.src_path}")
 
@@ -880,11 +902,11 @@ class IOC:
         return self._change_sources(filenames, IssueCode.SRC_DELETE, delete)
 
     def src_history(self, limit=None):
-        self._validate_project_path(self.name)
+        self._check_project_dir(self.name)
         return self.repository.history(limit=limit)
 
     def src_diff(self, commit=None, ref_commit=None):
-        self._validate_project_path(self.name)
+        self._check_project_dir(self.name)
         return self.repository.diff(commit=commit, ref_commit=ref_commit)
 
     def src_restore(self, commit, filenames=None, force=False):
@@ -945,7 +967,7 @@ class IOC:
             if os.path.islink(self.config_path):
                 raise ValueError(f"不支持写入符号链接: {self.config_path}")
             action = "应用" if apply else "更新"
-            completed_message = f"IOC {self.name} 的配置已{action}"
+            completed = f"IOC {self.name} 的配置已{action}: {self.config_path}"
             create_project = apply and presence == "absent"
             if create_project:
                 self._check_case_conflict(self.name)
@@ -953,27 +975,36 @@ class IOC:
                 raise IocNotFoundError(f"已登记的 IOC 项目目录丢失: {self.dir_path}")
             elif presence != "intact":
                 raise IocNotFoundError(f"项目尚未登记或目录已丢失: {self.name}")
-            with self._staging_dir() as staged_path:
+            with tempfile.TemporaryDirectory(
+                prefix=_STAGING_PREFIX, dir=settings.IOC_REPOSITORY_HOME
+            ) as tmp:
+                staged_path = Path(tmp)
                 if create_project:
                     self._prepare_directory(staged_path)
                 atomic_write(staged_path / settings.CONFIG_FILE_NAME, text)
-                with self._apply_staged_changes(
-                    staged_path,
-                    completed_message=completed_message,
-                    update_in_place=not create_project,
-                ):
+                backup_path = self._apply_staged_changes(staged_path, config_only=not create_project)
+
+            # 配置已生效，后续数据库操作失败也应保留新配置。
+            cfg.path = self.config_path
+            self.config = cfg
+            previous_state = self._state_data
+            try:
+                with self.state_manager.transaction():
                     if create_project:
                         self._register_new_project(presence)
                     self.record_operation(
                         IssueLevel.INFO, IssueCode.CONFIG_UPDATE, f"{action}配置 {self.config_path}"
                     )
-            # 原文已原子安装，复用校验结果，后续编辑指向项目内的文件。
-            cfg.path = self.config_path
-            self.config = cfg
+            except _DATABASE_WRITE_ERRORS as exc:
+                self._state_data = previous_state
+                raise IocPartialSuccessError(
+                    completed, "更新数据库", exc, backup_path=backup_path
+                ) from exc
+            self._cleanup_backup(backup_path, completed)
 
     def config_show(self):
         """打印配置文件 YAML 内容, 有校验 issues 也一并打印."""
-        self._validate_project_path(self.name)
+        self._check_project_dir(self.name)
         issues = self._check_config()
         if self.config.is_missing:
             print(f"[ERROR] 配置文件不存在: {self.config_path}")
@@ -991,7 +1022,7 @@ class IOC:
         """编辑独立副本。编辑器成功退出且配置通过校验后才替换工作区文件。"""
         with self._project_lock(self.name) as name:
             self._check_locked_name(name)
-            self._validate_project_path(name)
+            self._check_project_dir(name)
             self._require_registration()
             command = shlex.split(editor or os.environ.get("EDITOR") or "vim")
             with tempfile.TemporaryDirectory() as tmp:

@@ -8,6 +8,7 @@ from pathlib import Path
 from pydantic import AwareDatetime, TypeAdapter
 
 from core import settings
+from core.exceptions import DatabaseRollbackError
 from core.ioc_state_sql import SCHEMA_SQL, SCHEMA_VERSION
 from core.ioc_schema import (
     IocStateSchema,
@@ -218,7 +219,7 @@ class IocStateManager:
                 if not conn.in_transaction:
                     raise RuntimeError("state database is not in an active transaction")
                 conn.execute(f"RELEASE SAVEPOINT {point}" if point else "COMMIT")
-            except BaseException:
+            except BaseException as error:
                 if started and conn is self._conn and conn.in_transaction:
                     try:
                         conn.execute(
@@ -226,13 +227,12 @@ class IocStateManager:
                         )
                         if point:
                             conn.execute(f"RELEASE SAVEPOINT {point}")
-                    except sqlite3.Error as cleanup_error:
-                        print(
-                            f"failed to roll back the state database {self.db_path}: {cleanup_error}",
-                            file=sys.stderr,
-                        )
+                    except sqlite3.Error as rollback_error:
                         self._conn = self._ident = None
                         self._close_connection(conn)
+                        raise DatabaseRollbackError(
+                            self.db_path, error, rollback_error, savepoint=point
+                        ) from rollback_error
                 raise
 
     # --- 读写操作 ---
