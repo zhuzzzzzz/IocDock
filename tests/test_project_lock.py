@@ -79,6 +79,22 @@ def test_lock_only_uses_names(tmp_path, monkeypatch):
         }
 
 
+def test_require_project_lock_checks_own_thread_and_lock_scope():
+    obj = IOC("Alpha")
+    with IOC._project_lock("Beta"):
+        with pytest.raises(RuntimeError, match="未持有 IOC 项目锁: Alpha"):
+            obj._require_project_lock()
+        with IOC._project_lock("alpha"):
+            with IOC._project_lock("Alpha"):
+                obj._require_project_lock()
+            obj._require_project_lock()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with pytest.raises(RuntimeError, match="未持有 IOC 项目锁: Alpha"):
+                    pool.submit(obj._require_project_lock).result(timeout=2)
+        with pytest.raises(RuntimeError, match="未持有 IOC 项目锁: Alpha"):
+            obj._require_project_lock()
+
+
 def test_waiter_does_not_use_old_lock_after_rename(monkeypatch):
     obj = IOC.create("Alpha")
     waiting = threading.Event()
@@ -346,12 +362,11 @@ def test_process_exit_releases_lock():
 
 def test_waiter_checks_presence_after_first_create(monkeypatch):
     ctx = multiprocessing.get_context("fork")
-    waiting = ctx.Event()
+    start, waiting = ctx.Event(), ctx.Event()
     obj = IOC("Alpha")
     monkeypatch.setattr(settings, "PROJECT_LOCK_TIMEOUT", 3)
 
     def competing_create():
-        # fork 继承了父进程的线程局部变量，仍须独立获取锁。
         import fcntl
 
         flock = fcntl.flock
@@ -364,15 +379,19 @@ def test_waiter_checks_presence_after_first_create(monkeypatch):
                 raise
 
         fcntl.flock = notify_on_contention
+        assert start.wait(5)
         with pytest.raises(IocExistsError):
             IOC.create("Alpha")
 
-    with IOC._project_lock(obj.name):
-        worker = ctx.Process(target=competing_create)
-        worker.start()
-        assert waiting.wait(5)
-        IOC.create("Alpha")
-    worker.join(5)
+    worker = ctx.Process(target=competing_create)
+    worker.start()
+    try:
+        with IOC._project_lock(obj.name):
+            start.set()
+            assert waiting.wait(5)
+            IOC.create("Alpha")
+    finally:
+        worker.join(5)
     assert worker.exitcode == 0
     assert obj.presence == "intact"
 
@@ -429,7 +448,7 @@ def test_create_checks_presence_under_lock_before_staging(monkeypatch):
     reads = []
 
     def track_read(name):
-        assert any(key[-1] == name.lower() for key in ioc._project_lock_state.held)
+        assert name.lower() in ioc._project_lock_state.held
         assert not list(Path(settings.IOC_REPOSITORY_HOME).glob(".ioc-*"))
         reads.append(name)
         return exists(name)
@@ -437,6 +456,76 @@ def test_create_checks_presence_under_lock_before_staging(monkeypatch):
     monkeypatch.setattr(manager, "ioc_exists", track_read)
     IOC.create("Alpha")
     assert reads == ["Alpha"]
+
+
+@pytest.mark.parametrize("config_only", [False, True])
+def test_project_transaction_requires_lock_before_file_changes(config_only):
+    obj = IOC("Alpha")
+    target = Path(obj.dir_path)
+    staged = target.parent / ".ioc-test"
+    target.mkdir(parents=True)
+    staged.mkdir(mode=0o700)
+    Path(obj.config_path).write_text("old")
+    config = staged / settings.CONFIG_FILE_NAME
+    config.write_text("new")
+    config.chmod(0o600)
+
+    with pytest.raises(RuntimeError, match="未持有 IOC 项目锁: Alpha"):
+        obj._apply_staged_changes(staged, config_only=config_only)
+
+    assert staged.stat().st_mode & 0o777 == 0o700
+    assert config.stat().st_mode & 0o777 == 0o600
+    assert Path(obj.config_path).read_text() == "old"
+    assert not (target.parent / ".backup").exists()
+
+
+@pytest.mark.parametrize("config_only", [False, True])
+@pytest.mark.parametrize("kind", ["file", "symlink", "missing"])
+def test_project_transaction_rejects_invalid_staging_directory(tmp_path, config_only, kind):
+    obj = IOC("Alpha")
+    target = Path(obj.dir_path)
+    staged = target.parent / ".ioc-test"
+    target.mkdir(parents=True)
+    Path(obj.config_path).write_text("old")
+    if kind == "file":
+        staged.write_text("invalid")
+    elif kind == "symlink":
+        (tmp_path / settings.CONFIG_FILE_NAME).write_text("new")
+        staged.symlink_to(tmp_path)
+
+    error = FileNotFoundError if kind == "missing" else NotADirectoryError
+    with obj._project_lock(obj.name), pytest.raises(error) as exc:
+        obj._apply_staged_changes(staged, config_only=config_only)
+    assert str(staged) in str(exc.value)
+    assert Path(obj.config_path).read_text() == "old"
+    assert not (target.parent / ".backup").exists()
+
+
+@pytest.mark.parametrize("kind", ["directory", "symlink", "missing"])
+def test_project_transaction_rejects_invalid_staged_config(tmp_path, kind):
+    obj = IOC("Alpha")
+    target = Path(obj.dir_path)
+    staged = target.parent / ".ioc-test"
+    target.mkdir(parents=True)
+    Path(obj.config_path).write_text("old")
+    staged.mkdir()
+    config = staged / settings.CONFIG_FILE_NAME
+    if kind == "directory":
+        config.mkdir(mode=0o700)
+    elif kind == "symlink":
+        outside = tmp_path / "outside.yaml"
+        outside.write_text("new")
+        outside.chmod(0o600)
+        config.symlink_to(outside)
+
+    error = FileNotFoundError if kind == "missing" else ValueError
+    with obj._project_lock(obj.name), pytest.raises(error) as exc:
+        obj._apply_staged_changes(staged, config_only=True)
+    assert str(config) in str(exc.value)
+    if kind == "symlink":
+        assert outside.stat().st_mode & 0o777 == 0o600
+    assert Path(obj.config_path).read_text() == "old"
+    assert not (target.parent / ".backup").exists()
 
 
 @pytest.mark.parametrize("config_only", [False, True])
@@ -521,6 +610,41 @@ def test_database_write_failure_keeps_new_unregistered_project(monkeypatch, meth
     assert obj.dir_path in str(exc.value)
     assert obj.presence == "record_lost"
     assert (Path(obj.dir_path) / ".git").is_dir()
+
+
+@pytest.mark.parametrize("interrupt_at", ["backup", "install", "rollback"])
+def test_interrupt_during_project_transaction(monkeypatch, interrupt_at):
+    obj = IOC.create("Alpha")
+    target = Path(obj.dir_path)
+    (target / "original").write_text("keep")
+    backups = target.parent / ".backup"
+    rename = Path.rename
+
+    def interrupt_rename(path, dest):
+        if interrupt_at == "rollback" and dest == target:
+            if path.parent == backups:
+                raise KeyboardInterrupt("回滚中断")
+            raise KeyboardInterrupt("安装中断")
+        result = rename(path, dest)
+        if interrupt_at == "backup" and dest.parent == backups:
+            raise KeyboardInterrupt("备份后中断")
+        if interrupt_at == "install" and dest == target and path.parent != backups:
+            raise KeyboardInterrupt("安装后中断")
+        return result
+
+    monkeypatch.setattr(Path, "rename", interrupt_rename)
+    monkeypatch.setattr(obj.state_manager, "transaction", lambda: pytest.fail("不应开启写事务"))
+    with pytest.raises(KeyboardInterrupt, match="回滚中断" if interrupt_at == "rollback" else "后中断"):
+        IOC.create(obj.name, force=True)
+
+    if interrupt_at == "rollback":
+        backup, = backups.iterdir()
+        assert (backup / "original").read_text() == "keep"
+        assert not target.exists()
+    else:
+        assert (target / "original").read_text() == "keep"
+        assert not list(backups.iterdir())
+    assert not list(target.parent.glob(".ioc-*"))
 
 
 @pytest.mark.parametrize("existing", [False, True])

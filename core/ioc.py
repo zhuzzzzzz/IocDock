@@ -45,7 +45,14 @@ from core.versioned_directory import DirectoryState, VersionedDirectory
 
 NAME_PATTERN = re.compile(settings.IOC_NAME_PATTERN)
 _STAGING_PREFIX = ".ioc-"
-_DATABASE_WRITE_ERRORS = (sqlite3.Error, IocInitError, RuntimeError, OSError, KeyError, ValueError)
+_DATABASE_WRITE_ERRORS = (
+    sqlite3.Error,
+    IocInitError,
+    RuntimeError,
+    OSError,
+    KeyError,
+    ValueError,
+)
 
 
 def check_ioc_name(name):
@@ -76,9 +83,9 @@ _STATE_UNLOADED = object()
 class ScanFlag(str, Enum):
     """本地仓库条目的分类，与数据库中的巡检状态无关。"""
 
-    IOC = "ioc"          # 包括结构不完整的 IOC
+    IOC = "ioc"  # 包括结构不完整的 IOC
     DELETED = "deleted"  # 普通删除后仅保留 .git/ 的 IOC
-    OTHER = "other"      # 其他仓库条目
+    OTHER = "other"  # 其他仓库条目
 
 
 class IOC:
@@ -125,29 +132,31 @@ class IOC:
     @staticmethod
     @contextmanager
     def _project_lock(name, *other_names):
-        """按名称锁定项目，返回传入的第一个名称，供调用方核对实例是否已改名。
+        """按名称锁定一个或多个项目。加锁时不区分大小写。
 
-        不访问项目目录或数据库。先取项目锁，再进入 SQLite 事务或 Git 写操作。
-        锁文件独立于项目目录，释放时保留文件，避免等待者和新进程锁住不同的 inode。
-        所有项目共用一次等待时限，超时抛出 TimeoutError 并释放本次已获取的锁。
+        涉及多个项目时，应在最外层一次传入所有名称，各项目共用一个等待时限。
+        嵌套调用只应复用当前线程已持有的锁。
+        持锁期间不要通过 fork 创建子进程。
+
+        加锁成功时，返回传入的第一个项目名。
+        加锁失败时，释放本次已获取的锁并抛出异常。
+        退出 with 代码块时，自动释放本次获取的锁，保留锁文件。
         """
         names = (name, *other_names)
         for item in names:
             check_ioc_name(item)
-        lock_dir = Path(settings.IOC_REPOSITORY_HOME) / ".locks"
-        # fork 后子进程不能复用父进程的持锁标记。
-        keys = {(os.getpid(), lock_dir, item.lower()) for item in names}
         held = getattr(_project_lock_state, "held", set())
-        pending = keys - held
+        pending = {item.lower() for item in names} - held
         with ExitStack() as stack:
             if pending:
+                lock_dir = Path(settings.IOC_REPOSITORY_HOME) / ".locks"
                 lock_dir.mkdir(parents=True, exist_ok=True)
                 deadline = time.monotonic() + settings.PROJECT_LOCK_TIMEOUT
-                directory = os.open(lock_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                directory = os.open(lock_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW) # fmt: skip
                 stack.callback(os.close, directory)
                 flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
-                for _, _, lock_name in sorted(pending):
-                # 复制和重命名按相同顺序加锁，避免 A → B 与 B → A 互相等待。
+                # 排序只对本次申请的锁生效，嵌套申请新锁仍可能导致相互等待。
+                for lock_name in sorted(pending):
                     fd = os.open(f"{lock_name}.lock", flags, 0o600, dir_fd=directory)
                     stack.callback(os.close, fd)
                     while True:
@@ -157,13 +166,18 @@ class IOC:
                         except BlockingIOError:
                             remaining = deadline - time.monotonic()
                             if remaining <= 0:
-                                raise TimeoutError(f"等待 IOC 项目锁超时: {lock_name}") from None
+                                raise TimeoutError(f"等待 IOC 项目锁超时: {lock_name}") from None # fmt: skip
                             time.sleep(min(0.02, remaining))
                     stack.callback(fcntl.flock, fd, fcntl.LOCK_UN)
                 stack.callback(setattr, _project_lock_state, "held", held)
-                _project_lock_state.held = held | keys
+                _project_lock_state.held = held | pending
 
             yield name
+
+    def _require_project_lock(self):
+        """检查当前线程是否已持有本项目的锁。"""
+        if self.name.lower() not in getattr(_project_lock_state, "held", ()):
+            raise RuntimeError(f"当前线程未持有 IOC 项目锁: {self.name}")
 
     def _check_locked_name(self, locked_name):
         """共享实例在等锁期间可能已经改名，不能拿着旧名称的锁操作新项目。"""
@@ -187,7 +201,9 @@ class IOC:
         names.discard(exclude_name)
         for other in names:
             if other.lower() == lower:
-                raise IocExistsError(_CASE_CONFLICT_MESSAGE.format(name=name, other=other))
+                raise IocExistsError(
+                    _CASE_CONFLICT_MESSAGE.format(name=name, other=other)
+                )
 
     @staticmethod
     def _classify_repository_entry(path):
@@ -257,7 +273,14 @@ class IOC:
         return result
 
     @classmethod
-    def query(cls, filters=(), regex=False, list_from=None, load_config=False, load_state=False):
+    def query(
+        cls,
+        filters=(),
+        regex=False,
+        list_from=None,
+        load_config=False,
+        load_state=False,
+    ):
         """筛选本地项目，按需读取配置和登记状态，不触发巡检或补登记。"""
         conditions = []
         for expression in filters:
@@ -283,14 +306,18 @@ class IOC:
                 if ioc._state_data is not None:
                     values.update(ioc._state_data.model_dump(mode="json"))
                 else:
-                    values.update(status=IocStatus.UNKNOWN.value, status_message="未登记")
+                    values.update(
+                        status=IocStatus.UNKNOWN.value, status_message="未登记"
+                    )
             if load_config:
                 cls._check_project_dir(name, allow_missing=True)
                 ioc.config.load()
                 if ioc.config.is_valid:
                     data = ioc.config.data.model_dump()
                     values.update(data)
-                    values.update({k: v for k, v in data["basic"].items() if k != "name"})
+                    values.update(
+                        {k: v for k, v in data["basic"].items() if k != "name"}
+                    )
             if all(cls._matches(values, key, value) for key, value in conditions):
                 projects.append(ioc)
         return projects
@@ -340,7 +367,9 @@ class IOC:
     @classmethod
     def refresh_all(cls):
         """巡检项目，补建缺失登记，并修正配置名称。"""
-        registered = {row["name"] for row in get_state_manager().read_ioc(fields="name")}
+        registered = {
+            row["name"] for row in get_state_manager().read_ioc(fields="name")
+        }
         names = sorted(registered | cls.list_repository(ScanFlag.IOC).keys())
         results = {}
         for name in names:
@@ -378,11 +407,16 @@ class IOC:
             if presence == "record_lost":
                 self._register_missing_record()
             manager.update_ioc(
-                self.name, status=status, status_message=message, checked_at=get_now_str()
+                self.name,
+                status=status,
+                status_message=message,
+                checked_at=get_now_str(),
             )
             manager.delete_issues(self.name, IssueSource.CHECK)
             manager.add_issues(
-                self.name, IssueSource.CHECK, sort_by_priority(issues)[:settings.MAX_CHECK_ISSUES]
+                self.name,
+                IssueSource.CHECK,
+                sort_by_priority(issues)[: settings.MAX_CHECK_ISSUES],
             )
         self._repair_config_name()
         return True
@@ -390,10 +424,19 @@ class IOC:
     def _register_missing_record(self):
         self._check_case_conflict(self.name)
         self._insert_registration(created_at=None)
-        self.state_manager.add_issues(self.name, IssueSource.REPAIR, [IssueEntry(
-            source=IssueSource.REPAIR, level=IssueLevel.INFO, code=IssueCode.RECORD_RESET,
-            message=f"补建项目登记: {self.name}", time=get_now_str(),
-        )])
+        self.state_manager.add_issues(
+            self.name,
+            IssueSource.REPAIR,
+            [
+                IssueEntry(
+                    source=IssueSource.REPAIR,
+                    level=IssueLevel.INFO,
+                    code=IssueCode.RECORD_RESET,
+                    message=f"补建项目登记: {self.name}",
+                    time=get_now_str(),
+                )
+            ],
+        )
 
     def _read_state(self):
         manager = self.state_manager
@@ -405,20 +448,28 @@ class IOC:
 
     def _collect_check_issues(self, presence):
         if presence == "dir_lost":
-            return [IssueEntry(
-                source=IssueSource.CHECK, level=IssueLevel.ERROR,
-                code=IssueCode.DIR_MISSING,
-                message=_PRESENCE_MESSAGES["dir_lost"].format(
-                    name=self.name, path=self.dir_path),
-                time=get_now_str(),
-            )]
+            return [
+                IssueEntry(
+                    source=IssueSource.CHECK,
+                    level=IssueLevel.ERROR,
+                    code=IssueCode.DIR_MISSING,
+                    message=_PRESENCE_MESSAGES["dir_lost"].format(
+                        name=self.name, path=self.dir_path
+                    ),
+                    time=get_now_str(),
+                )
+            ]
         issues = self._check_config()
         if not os.path.isdir(self.src_path):
-            issues.append(IssueEntry(
-                source=IssueSource.CHECK, level=IssueLevel.ERROR,
-                code=IssueCode.STRUCTURE_INVALID,
-                message=f"source directory not found: {self.src_path}", time=get_now_str(),
-            ))
+            issues.append(
+                IssueEntry(
+                    source=IssueSource.CHECK,
+                    level=IssueLevel.ERROR,
+                    code=IssueCode.STRUCTURE_INVALID,
+                    message=f"source directory not found: {self.src_path}",
+                    time=get_now_str(),
+                )
+            )
         issues += self._check_repository()
         return issues
 
@@ -438,7 +489,9 @@ class IOC:
             primary = warnings[0]
         else:
             return IocStatus.NORMAL, "检查正常"
-        brief = next((line.strip() for line in primary.message.splitlines() if line.strip()), "")
+        brief = next(
+            (line.strip() for line in primary.message.splitlines() if line.strip()), ""
+        )
         if brief:
             message += f"：{brief}"
         return status, message if len(message) <= 200 else message[:197] + "..."
@@ -446,10 +499,19 @@ class IOC:
     def record_operation(self, level, code, message):
         with self._project_lock(self.name) as name:
             self._check_locked_name(name)
-            self.state_manager.add_issues(name, IssueSource.OPERATION, [IssueEntry(
-                source=IssueSource.OPERATION, level=level, code=code,
-                message=message, time=get_now_str(),
-            )])
+            self.state_manager.add_issues(
+                name,
+                IssueSource.OPERATION,
+                [
+                    IssueEntry(
+                        source=IssueSource.OPERATION,
+                        level=level,
+                        code=code,
+                        message=message,
+                        time=get_now_str(),
+                    )
+                ],
+            )
             self._state_data = _STATE_UNLOADED
 
     def _config_name_mismatch(self, config):
@@ -462,31 +524,51 @@ class IOC:
         issues = list(self.config.issues)
         mismatch = self._config_name_mismatch(self.config)
         if mismatch:
-            issues.append(IssueEntry(
-                source=IssueSource.CHECK, level=IssueLevel.WARNING,
-                code=IssueCode.CONFIG_INVALID, message=mismatch, time=get_now_str(),
-            ))
+            issues.append(
+                IssueEntry(
+                    source=IssueSource.CHECK,
+                    level=IssueLevel.WARNING,
+                    code=IssueCode.CONFIG_INVALID,
+                    message=mismatch,
+                    time=get_now_str(),
+                )
+            )
         return issues
 
     def _repair_config_name(self):
         """修正配置名称并记录结果，失败时由调用方决定是否继续。"""
-        if not self._config_name_mismatch(self.config) or not os.path.isdir(self.dir_path):
+        if not self._config_name_mismatch(self.config) or not os.path.isdir(
+            self.dir_path
+        ):
             return
         message = f"basic.name: {self.config.data.basic.name!r} → {self.name!r}"
         try:
-            changed = self.config.update_fields({"basic.name": self.name}, raise_on_error=True)
+            changed = self.config.update_fields(
+                {"basic.name": self.name}, raise_on_error=True
+            )
         except Exception as error:
             with preserve_error(error, "记录配置名称修复结果"):
-                self._record_name_repair(IssueLevel.ERROR, f"修正失败，{message}，原因是 {error}")
+                self._record_name_repair(
+                    IssueLevel.ERROR, f"修正失败，{message}，原因是 {error}"
+                )
             raise
         if changed:
             self._record_name_repair(IssueLevel.INFO, message)
 
     def _record_name_repair(self, level, message):
-        self.state_manager.add_issues(self.name, IssueSource.REPAIR, [IssueEntry(
-            source=IssueSource.REPAIR, level=level, code=IssueCode.CONFIG_NAME_REPAIR,
-            message=message, time=get_now_str(),
-        )])
+        self.state_manager.add_issues(
+            self.name,
+            IssueSource.REPAIR,
+            [
+                IssueEntry(
+                    source=IssueSource.REPAIR,
+                    level=level,
+                    code=IssueCode.CONFIG_NAME_REPAIR,
+                    message=message,
+                    time=get_now_str(),
+                )
+            ],
+        )
 
     def _check_repository(self):
         report = self.repository.check()
@@ -563,7 +645,9 @@ class IOC:
             try:
                 with ioc.state_manager.transaction():
                     ioc._register_new_project(presence)
-                    ioc.record_operation(IssueLevel.INFO, IssueCode.CREATE, f"创建项目 {name}")
+                    ioc.record_operation(
+                        IssueLevel.INFO, IssueCode.CREATE, f"创建项目 {name}"
+                    )
             except _DATABASE_WRITE_ERRORS as exc:
                 raise IocPartialSuccessError(
                     completed, "更新数据库", exc, backup_path=backup_path
@@ -580,7 +664,9 @@ class IOC:
         """只在新建登记时转换数据库错误，保留其他阶段的异常类型。"""
         manager = self.state_manager
         try:
-            manager.create_ioc(self.name, created_at=created_at, status_message="尚未检查")
+            manager.create_ioc(
+                self.name, created_at=created_at, status_message="尚未检查"
+            )
         except (sqlite3.Error, RuntimeError) as exc:
             reason = str(exc) or type(exc).__name__
             raise IocInitError(f"无法登记 IOC {self.name}: {reason}") from exc
@@ -600,43 +686,58 @@ class IOC:
         return path
 
     def _apply_staged_changes(self, staged_path, *, config_only=False):
-        """安装目录或配置。仅安装失败时回滚，成功后返回旧内容的备份路径。"""
+        """将暂存项目目录中的变更应用到本地项目目录。config_only=True 时仅替换配置文件。
+
+        调用前必须持有对应的项目锁。
+        若目标已存在，先将其移到备份路径，再将暂存内容移到正式路径。
+        成功时，新内容生效，返回备份路径。没有备份时返回 None。
+        失败时，尝试撤销已执行的变更，并抛出异常。
+        """
+        self._require_project_lock()
+        # 1. 校验暂存路径和目标路径，设置权限，按需生成备份路径
+        if not stat.S_ISDIR(staged_path.lstat().st_mode):
+            raise NotADirectoryError(f"暂存路径不是目录: {staged_path}")
         backup_path = None
         if config_only:
             target = Path(self.config_path)
             if target.is_symlink():
                 raise ValueError(f"不支持写入符号链接: {target}")
             staged_path = staged_path / settings.CONFIG_FILE_NAME
+            if not stat.S_ISREG(staged_path.lstat().st_mode):
+                raise ValueError(f"暂存配置不是普通文件: {staged_path}")
             staged_path.chmod(0o664)
             if target.exists():
-                # 硬链接保留旧内容，原配置在原子替换前始终可读。
+                if not target.is_file():
+                    raise ValueError(f"配置路径不是普通文件: {target}")
                 backup_path = self._backup_path()
-                os.link(target, backup_path)
         else:
             target = Path(self.dir_path)
             staged_path.chmod(0o775)
             if self._check_project_dir(self.name, allow_missing=True):
                 backup_path = self._backup_path()
-                target.rename(backup_path)
-
+        rollback = ExitStack()
         try:
-            if config_only:
-                staged_path.replace(target)
-            else:
-                staged_path.rename(target)
+            # 2. 注册撤销备份的回调，再创建备份
+            if backup_path is not None:
+                rollback.callback(
+                    lambda: backup_path.rename(target) if not target.exists() else None
+                )
+                target.rename(backup_path)
+            # 3. 注册撤销变更的回调
+            rollback.callback(
+                lambda: target.rename(staged_path) if not staged_path.exists() else None
+            )
+            # 4. 应用变更
+            staged_path.rename(target)
         except BaseException as error:
-            if backup_path is None:
-                raise
+            # 5. 异常时逆序执行回滚
             try:
-                if config_only:
-                    # 替换失败时原配置仍在原处，只需撤销硬链接。
-                    backup_path.unlink()
-                else:
-                    backup_path.rename(target)
+                rollback.close()
             except Exception as rollback_error:
                 raise IocRollbackError(
                     f"IOC {self.name}", error, rollback_error, backup_path=backup_path
                 ) from rollback_error
+            error.add_note("项目回滚成功")
             raise
         return backup_path
 
@@ -683,7 +784,9 @@ class IOC:
             if has_dir and not force:
                 head, _, changes = self.repository.read_state()
                 if head is None:
-                    changes["added"] = [p for p in changes["added"] if p != "src/.gitkeep"]
+                    changes["added"] = [
+                        p for p in changes["added"] if p != "src/.gitkeep"
+                    ]
                 if any(changes.values()):
                     raise UncommittedChangesError(
                         f"{self.name} 有未提交改动: "
@@ -736,7 +839,9 @@ class IOC:
                         raise IocExistsError(f"{new_name}: already registered")
                     if has_source:
                         if has_target:
-                            raise IocExistsError(f"{new_name}: directory already exists")
+                            raise IocExistsError(
+                                f"{new_name}: directory already exists"
+                            )
                         os.rename(old_dir, new_dir)
                         moved = True
                     elif not (force and has_target):
@@ -767,12 +872,16 @@ class IOC:
                     step = "写入配置名称修复记录"
                 error = IocPartialSuccessError(completed, step, exc)
                 with preserve_error(error, "记录重命名结果"):
-                    self.record_operation(IssueLevel.WARNING, IssueCode.RENAME, str(error))
+                    self.record_operation(
+                        IssueLevel.WARNING, IssueCode.RENAME, str(error)
+                    )
                 raise error from exc
             try:
                 self.record_operation(IssueLevel.INFO, IssueCode.RENAME, message)
             except sqlite3.Error as exc:
-                raise IocPartialSuccessError(completed, "写入重命名操作记录", exc) from exc
+                raise IocPartialSuccessError(
+                    completed, "写入重命名操作记录", exc
+                ) from exc
             return self
 
     @classmethod
@@ -786,7 +895,9 @@ class IOC:
             presence = dest.presence
             if presence != "absent" and not force:
                 raise IocExistsError(
-                    _PRESENCE_MESSAGES[presence].format(name=dest_name, path=dest.dir_path)
+                    _PRESENCE_MESSAGES[presence].format(
+                        name=dest_name, path=dest.dir_path
+                    )
                 )
             cls._check_case_conflict(dest_name)
 
@@ -800,12 +911,15 @@ class IOC:
                 repository = dest._prepare_directory(staged_path)
                 for filename in filenames:
                     shutil.copy2(
-                        os.path.join(src.src_path, filename), staged_path / "src" / filename
+                        os.path.join(src.src_path, filename),
+                        staged_path / "src" / filename,
                     )
                 if src.config.is_valid:
                     data = src.config.data.model_dump()
                     data["basic"]["name"] = dest_name
-                    atomic_write(staged_path / settings.CONFIG_FILE_NAME, yaml_to_string(data))
+                    atomic_write(
+                        staged_path / settings.CONFIG_FILE_NAME, yaml_to_string(data)
+                    )
                 repository.commit(f"copy from {src_name}")
                 backup_path = dest._apply_staged_changes(staged_path)
 
@@ -813,7 +927,9 @@ class IOC:
             try:
                 with dest.state_manager.transaction():
                     dest._register_new_project(presence)
-                    dest.record_operation(IssueLevel.INFO, IssueCode.COPY, f"复制自 {src_name}")
+                    dest.record_operation(
+                        IssueLevel.INFO, IssueCode.COPY, f"复制自 {src_name}"
+                    )
             except _DATABASE_WRITE_ERRORS as exc:
                 raise IocPartialSuccessError(
                     completed, "更新数据库", exc, backup_path=backup_path
@@ -832,14 +948,20 @@ class IOC:
         self._require_src()
         with os.scandir(self.src_path) as entries:
             return sorted(
-                e.name for e in entries
+                e.name
+                for e in entries
                 if e.is_file(follow_symlinks=False) and not e.name.startswith(".")
             )
 
     @staticmethod
     def _src_filename(name):
         name = os.fspath(name)
-        if not name or name.startswith(".") or os.path.basename(name) != name or "\0" in name:
+        if (
+            not name
+            or name.startswith(".")
+            or os.path.basename(name) != name
+            or "\0" in name
+        ):
             raise ValueError(f"无效的源文件名: {name!r}")
         return name
 
@@ -872,12 +994,15 @@ class IOC:
             if result["failed"]:
                 level = IssueLevel.WARNING if result["success"] else IssueLevel.ERROR
             self.record_operation(
-                level, code, f"成功 {len(result['success'])} 个，失败 {len(result['failed'])} 个"
+                level,
+                code,
+                f"成功 {len(result['success'])} 个，失败 {len(result['failed'])} 个",
             )
             return result
 
     def src_add(self, file_paths, force=False):
         """按路径添加本地文件，默认拒绝覆盖已有文件。"""
+
         def add(file_path):
             if not os.path.isfile(file_path):
                 raise FileNotFoundError(f"源文件不存在: {file_path}")
@@ -893,6 +1018,7 @@ class IOC:
 
     def src_delete(self, filenames):
         """只接受 src/ 下的文件名，禁止删除目录、隐藏文件及外部路径。"""
+
         def delete(filename):
             target = os.path.join(self.src_path, self._src_filename(filename))
             if not os.path.isfile(target) or os.path.islink(target):
@@ -919,16 +1045,21 @@ class IOC:
                 filenames = [
                     os.path.basename(path)
                     for path in self.repository.list_files(commit, "src")
-                    if os.path.dirname(path) == "src" and not os.path.basename(path).startswith(".")
+                    if os.path.dirname(path) == "src"
+                    and not os.path.basename(path).startswith(".")
                 ]
-            paths = list(dict.fromkeys("src/" + self._src_filename(name) for name in filenames))
+            paths = list(
+                dict.fromkeys("src/" + self._src_filename(name) for name in filenames)
+            )
             for path in paths:
                 if os.path.isdir(os.path.join(self.dir_path, path)):
                     raise IsADirectoryError(path)
             if paths:
                 self.repository.restore_files(commit, paths, force=force)
                 self.record_operation(
-                    IssueLevel.INFO, IssueCode.RESTORE, f"从 {commit[:8]} 恢复 {len(paths)} 个源文件"
+                    IssueLevel.INFO,
+                    IssueCode.RESTORE,
+                    f"从 {commit[:8]} 恢复 {len(paths)} 个源文件",
                 )
             return len(paths)
 
@@ -954,13 +1085,15 @@ class IOC:
             raise IocNotFoundError(f"项目尚未登记: {self.name}")
 
     def _replace_config(self, path, *, apply=False, validated=None):
-        """先校验配置和项目名，再原子替换，保留 YAML 注释和排版。"""
+        """先校验配置和项目名，再替换配置文件，保留 YAML 注释和排版。"""
         with self._project_lock(self.name) as name:
             self._check_locked_name(name)
             presence = self.presence
             if not apply and presence in ("absent", "dir_lost"):
                 raise IocNotFoundError(f"IOC 项目目录不存在: {self.dir_path}")
-            cfg, text = self._validate_config_file(path) if validated is None else validated
+            cfg, text = (
+                self._validate_config_file(path) if validated is None else validated
+            )
             mismatch = self._config_name_mismatch(cfg)
             if mismatch:
                 raise IocConfigError(path, mismatch)
@@ -982,7 +1115,9 @@ class IOC:
                 if create_project:
                     self._prepare_directory(staged_path)
                 atomic_write(staged_path / settings.CONFIG_FILE_NAME, text)
-                backup_path = self._apply_staged_changes(staged_path, config_only=not create_project)
+                backup_path = self._apply_staged_changes(
+                    staged_path, config_only=not create_project
+                )
 
             # 配置已生效，后续数据库操作失败也应保留新配置。
             cfg.path = self.config_path
@@ -993,7 +1128,9 @@ class IOC:
                     if create_project:
                         self._register_new_project(presence)
                     self.record_operation(
-                        IssueLevel.INFO, IssueCode.CONFIG_UPDATE, f"{action}配置 {self.config_path}"
+                        IssueLevel.INFO,
+                        IssueCode.CONFIG_UPDATE,
+                        f"{action}配置 {self.config_path}",
                     )
             except _DATABASE_WRITE_ERRORS as exc:
                 self._state_data = previous_state

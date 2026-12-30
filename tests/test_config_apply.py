@@ -138,39 +138,87 @@ def test_apply_new_project_keeps_config_when_registration_fails(project, monkeyp
     assert Path(obj.config_path).read_bytes() == source.read_bytes()
 
 
+def test_config_update_rejects_directory_before_backup(project):
+    obj, source = project
+    IOC.create(obj.name)
+    target = Path(obj.config_path)
+    target.mkdir()
+    (target / "original").write_text("keep")
+    with pytest.raises(ValueError, match="配置路径不是普通文件"):
+        obj.config_update(source)
+    assert (target / "original").read_text() == "keep"
+    assert not (target.parent.parent / ".backup").exists()
+
+
 @pytest.mark.parametrize("fail_rollback", [False, True])
 def test_config_install_failure_skips_database(project, monkeypatch, capsys, fail_rollback):
     obj, source = project
     obj.config_apply(source)
     before = source.read_bytes()
     source.write_text("# updated\n" + source.read_text())
+    target = Path(obj.config_path)
     backup_dir = Path(obj.dir_path).parent / ".backup"
-    unlink = Path.unlink
+    rename = Path.rename
 
-    def fail_replace(path, dest):
-        assert dest == Path(obj.config_path)
-        raise PermissionError("模拟替换失败")
-
-    def fail_unlink(path, **kwargs):
-        if path.parent == backup_dir:
-            raise PermissionError("模拟撤销硬链接失败")
-        return unlink(path, **kwargs)
+    def fail_rename(path, dest):
+        if dest == target and path.parent.name.startswith(".ioc-"):
+            assert not target.exists()
+            backup, = backup_dir.iterdir()
+            assert backup.read_bytes() == before
+            raise PermissionError("模拟替换失败")
+        if fail_rollback and path.parent == backup_dir:
+            raise PermissionError("模拟恢复配置失败")
+        return rename(path, dest)
 
     monkeypatch.setattr(obj.state_manager, "transaction", lambda: pytest.fail("不应开启写事务"))
-    monkeypatch.setattr(Path, "replace", fail_replace)
-    if fail_rollback:
-        monkeypatch.setattr(Path, "unlink", fail_unlink)
+    monkeypatch.setattr(Path, "rename", fail_rename)
     assert dispatch(COMMANDS, ["ioc", "config", "update", str(source)]) == 1
     output = capsys.readouterr().out
     assert "模拟替换失败" in output and "部分成功" not in output
-    assert Path(obj.config_path).read_bytes() == before
     if fail_rollback:
+        assert not target.exists()
         backup, = backup_dir.iterdir()
         assert backup.read_bytes() == before
-        assert "项目回滚失败" in output and "模拟撤销硬链接失败" in output
+        assert "项目回滚失败" in output and "模拟恢复配置失败" in output
+        assert "项目回滚成功" not in output
         assert str(backup) in output
     else:
+        assert output.splitlines() == ["更新失败: 模拟替换失败", "  - 项目回滚成功"]
+        assert target.read_bytes() == before
         assert not list(backup_dir.iterdir())
+
+
+@pytest.mark.parametrize("existing, interrupt_at", [(False, "install"), (True, "backup"), (True, "install")])
+def test_interrupt_during_config_update_restores_original_state(project, monkeypatch, existing, interrupt_at):
+    obj, source = project
+    if existing:
+        obj.config_apply(source)
+    else:
+        IOC.create(obj.name)
+    before = source.read_bytes()
+    source.write_text("# updated\n" + source.read_text())
+    target = Path(obj.config_path)
+    rename = Path.rename
+
+    def interrupt_rename(path, dest):
+        result = rename(path, dest)
+        if interrupt_at == "backup" and dest.parent.name == ".backup":
+            assert not target.exists() and dest.read_bytes() == before
+            raise KeyboardInterrupt
+        if interrupt_at == "install" and path.parent.name.startswith(".ioc-"):
+            assert target.read_bytes() == source.read_bytes()
+            raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(Path, "rename", interrupt_rename)
+    monkeypatch.setattr(obj.state_manager, "transaction", lambda: pytest.fail("不应开启写事务"))
+    with pytest.raises(KeyboardInterrupt):
+        obj.config_update(source)
+    if existing:
+        assert target.read_bytes() == before
+    else:
+        assert not target.exists()
+    assert not list(target.parent.parent.glob(".backup/.Alpha.*"))
 
 
 def test_cli_reports_database_rollback_failure_separately(project, monkeypatch, capsys):
