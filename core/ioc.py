@@ -22,7 +22,6 @@ from core import settings
 from core.exceptions import (
     IocConfigError,
     IocExistsError,
-    IocInitError,
     IocNotFoundError,
     IocPartialSuccessError,
     IocRollbackError,
@@ -45,14 +44,6 @@ from core.versioned_directory import DirectoryState, VersionedDirectory
 
 NAME_PATTERN = re.compile(settings.IOC_NAME_PATTERN)
 _STAGING_PREFIX = ".ioc-"
-_DATABASE_WRITE_ERRORS = (
-    sqlite3.Error,
-    IocInitError,
-    RuntimeError,
-    OSError,
-    KeyError,
-    ValueError,
-)
 
 
 def check_ioc_name(name):
@@ -173,11 +164,6 @@ class IOC:
                 _project_lock_state.held = held | pending
 
             yield name
-
-    def _require_project_lock(self):
-        """检查当前线程是否已持有本项目的锁。"""
-        if self.name.lower() not in getattr(_project_lock_state, "held", ()):
-            raise RuntimeError(f"当前线程未持有 IOC 项目锁: {self.name}")
 
     def _check_locked_name(self, locked_name):
         """共享实例在等锁期间可能已经改名，不能拿着旧名称的锁操作新项目。"""
@@ -423,8 +409,9 @@ class IOC:
 
     def _register_missing_record(self):
         self._check_case_conflict(self.name)
-        self._insert_registration(created_at=None)
-        self.state_manager.add_issues(
+        manager = self.state_manager
+        manager.create_ioc(self.name, created_at=None)
+        manager.add_issues(
             self.name,
             IssueSource.REPAIR,
             [
@@ -625,7 +612,14 @@ class IOC:
 
     @classmethod
     def create(cls, name, force=False):
-        """创建空项目. force=True 时覆盖同名目录并重新登记项目."""
+        """创建并登记空项目，返回对应的 IOC 实例。
+
+        同名目录或登记已存在时，默认抛出 IocExistsError。
+        force=True 时替换同名目录并重新登记，旧登记及其关联日志会被删除。
+        名称仅大小写不同时，即使指定 force=True 也会抛出 IocExistsError。
+
+        若抛出 IocPartialSuccessError，新目录已生效，但数据库更新或旧备份清理失败。
+        """
         ioc = cls(name)
         with cls._project_lock(name):
             presence = ioc.presence
@@ -634,11 +628,12 @@ class IOC:
                     _PRESENCE_MESSAGES[presence].format(name=name, path=ioc.dir_path)
                 )
             cls._check_case_conflict(name)
+
             with tempfile.TemporaryDirectory(
                 prefix=_STAGING_PREFIX, dir=settings.IOC_REPOSITORY_HOME
             ) as tmp:
                 staged_path = Path(tmp)
-                ioc._prepare_directory(staged_path)
+                cls._init_project_directory(staged_path)
                 backup_path = ioc._apply_staged_changes(staged_path)
 
             completed = f"IOC {name} 的项目目录已创建: {ioc.dir_path}"
@@ -648,7 +643,7 @@ class IOC:
                     ioc.record_operation(
                         IssueLevel.INFO, IssueCode.CREATE, f"创建项目 {name}"
                     )
-            except _DATABASE_WRITE_ERRORS as exc:
+            except Exception as exc:
                 raise IocPartialSuccessError(
                     completed, "更新数据库", exc, backup_path=backup_path
                 ) from exc
@@ -656,20 +651,16 @@ class IOC:
         return ioc
 
     def _register_new_project(self, presence):
-        if presence in ("intact", "dir_lost"):
-            self.state_manager.delete_ioc(self.name)
-        self._insert_registration(created_at=get_now_str())
+        """登记新项目，删除已有的同名登记及其关联日志。
 
-    def _insert_registration(self, *, created_at):
-        """只在新建登记时转换数据库错误，保留其他阶段的异常类型。"""
+        presence 为项目安装前的状态，调用方须持有项目锁并开启数据库写事务。
+        """
         manager = self.state_manager
-        try:
-            manager.create_ioc(
-                self.name, created_at=created_at, status_message="尚未检查"
-            )
-        except (sqlite3.Error, RuntimeError) as exc:
-            reason = str(exc) or type(exc).__name__
-            raise IocInitError(f"无法登记 IOC {self.name}: {reason}") from exc
+        if presence in ("intact", "dir_lost"):
+            manager.delete_ioc(self.name)
+        manager.create_ioc(
+            self.name, created_at=get_now_str(), status_message="尚未检查"
+        )
 
     def _backup_path(self):
         """按需创建仓库备份目录，避开同一秒内遗留的备份。"""
@@ -688,12 +679,13 @@ class IOC:
     def _apply_staged_changes(self, staged_path, *, config_only=False):
         """将暂存项目目录中的变更应用到本地项目目录。config_only=True 时仅替换配置文件。
 
-        调用前必须持有对应的项目锁。
+        当前线程未持有本项目的锁时，抛出 RuntimeError。
         若目标已存在，先将其移到备份路径，再将暂存内容移到正式路径。
         成功时，新内容生效，返回备份路径。没有备份时返回 None。
         失败时，尝试撤销已执行的变更，并抛出异常。
         """
-        self._require_project_lock()
+        if self.name.lower() not in getattr(_project_lock_state, "held", ()):
+            raise RuntimeError(f"当前线程未持有 IOC 项目锁: {self.name}")
         # 1. 校验暂存路径和目标路径，设置权限，按需生成备份路径
         if not stat.S_ISDIR(staged_path.lstat().st_mode):
             raise NotADirectoryError(f"暂存路径不是目录: {staged_path}")
@@ -756,10 +748,13 @@ class IOC:
                 completed_message, f"清理旧备份 {backup_path}", exc
             ) from exc
 
-    def _prepare_directory(self, target_path):
-        """在目标目录中创建新项目的 src/ 和 Git 仓库。"""
-        (target_path / "src").mkdir()
-        (target_path / "src" / ".gitkeep").touch()
+    @staticmethod
+    def _init_project_directory(target_path):
+        """在已创建的空目录中初始化项目结构，返回尚未提交的 Git 仓库。"""
+        src_path = target_path / "src"
+        src_path.mkdir()
+        (src_path / ".gitkeep").touch()
+
         repository = VersionedDirectory(target_path)
         repository.init()
         return repository
@@ -908,7 +903,7 @@ class IOC:
                 prefix=_STAGING_PREFIX, dir=settings.IOC_REPOSITORY_HOME
             ) as tmp:
                 staged_path = Path(tmp)
-                repository = dest._prepare_directory(staged_path)
+                repository = cls._init_project_directory(staged_path)
                 for filename in filenames:
                     shutil.copy2(
                         os.path.join(src.src_path, filename),
@@ -930,7 +925,7 @@ class IOC:
                     dest.record_operation(
                         IssueLevel.INFO, IssueCode.COPY, f"复制自 {src_name}"
                     )
-            except _DATABASE_WRITE_ERRORS as exc:
+            except Exception as exc:
                 raise IocPartialSuccessError(
                     completed, "更新数据库", exc, backup_path=backup_path
                 ) from exc
@@ -1113,7 +1108,7 @@ class IOC:
             ) as tmp:
                 staged_path = Path(tmp)
                 if create_project:
-                    self._prepare_directory(staged_path)
+                    self._init_project_directory(staged_path)
                 atomic_write(staged_path / settings.CONFIG_FILE_NAME, text)
                 backup_path = self._apply_staged_changes(
                     staged_path, config_only=not create_project
@@ -1132,7 +1127,7 @@ class IOC:
                         IssueCode.CONFIG_UPDATE,
                         f"{action}配置 {self.config_path}",
                     )
-            except _DATABASE_WRITE_ERRORS as exc:
+            except Exception as exc:
                 self._state_data = previous_state
                 raise IocPartialSuccessError(
                     completed, "更新数据库", exc, backup_path=backup_path

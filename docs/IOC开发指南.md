@@ -28,7 +28,7 @@
 - 回滚成功时，给原异常附加“项目回滚成功”备注并重新抛出，命令仍以失败退出。
 - 回滚操作出错时，`IocRollbackError` 同时报告安装错误和回滚错误。若回滚期间再次按下 Ctrl+C，中断继续向上传递。此时应先核对正式路径和 `.backup/` 中的旧内容。
 
-数据库写入或提交失败时，已安装的新目录或配置继续生效，旧备份留在原处。普通写入错误由业务方法报告为 `IocPartialSuccessError`，有备份时附上路径。若数据库回滚失败，数据库层直接抛出 `DatabaseRollbackError`，项目层原样传递。
+新目录或配置生效后，若数据库事务抛出 `Exception`，业务方法保留旧备份，抛出 `IocPartialSuccessError`，并通过 `__cause__` 保留原异常。若数据库回滚也失败，`__cause__` 为 `DatabaseRollbackError`。CLI 报告部分成功，显示数据库错误和已有备份的路径。
 
 首次创建后缺少登记，可通过巡检补登记。强制覆盖后可能出现新目录和旧登记并存，即使 `presence` 为 `intact`，也应核对登记及备份，避免直接重试强制覆盖。
 
@@ -39,7 +39,7 @@
 | `IocRollbackError` | 恢复项目目录、配置文件或撤销重命名失败 | `action` 描述项目操作，`backup_path` 指向本次备份，无备份时为 `None`。 |
 | `DatabaseRollbackError` | SQLite 事务或保存点回滚失败 | `db_path` 指向数据库，`savepoint` 为保存点名称，整笔事务回滚时为 `None`。 |
 
-两类异常都保留 `original_error` 和 `rollback_error`，CLI 均计为失败。只有 `IocRollbackError` 继承 `IocError`。重命名使用独立流程，数据库回滚失败后仍会尝试撤销目录改名。若撤销改名也失败，外层抛出 `IocRollbackError`，其 `original_error` 为 `DatabaseRollbackError`。
+两类异常都保留 `original_error` 和 `rollback_error`。CLI 直接收到这两类异常时计为失败。只有 `IocRollbackError` 继承 `IocError`。重命名使用独立流程，数据库回滚失败后仍会尝试撤销目录改名。若撤销改名也失败，外层抛出 `IocRollbackError`，其 `original_error` 为 `DatabaseRollbackError`。
 
 重试前先核对数据库登记、当前文件和备份。SQLite 回滚出错后，状态管理器会关闭原连接，继续使用该实例前需调用 `connect()`。
 

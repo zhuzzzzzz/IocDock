@@ -221,7 +221,7 @@ def test_interrupt_during_config_update_restores_original_state(project, monkeyp
     assert not list(target.parent.parent.glob(".backup/.Alpha.*"))
 
 
-def test_cli_reports_database_rollback_failure_separately(project, monkeypatch, capsys):
+def test_cli_reports_partial_success_when_config_database_rollback_fails(project, monkeypatch, capsys):
     obj, source = project
     obj.config_apply(source)
     before = source.read_bytes()
@@ -241,7 +241,8 @@ def test_cli_reports_database_rollback_failure_separately(project, monkeypatch, 
     assert "数据库回滚失败" in output and "项目回滚失败" not in output
     assert manager.db_path in output and "模拟记录失败" in output
     backup, = (Path(obj.dir_path).parent / ".backup").iterdir()
-    assert "部分成功" not in output and str(backup) not in output
+    assert "部分成功" in output and str(backup) in output
+    assert obj.config_path in output
     assert backup.read_bytes() == before
     assert Path(obj.config_path).read_bytes() == source.read_bytes()
 
@@ -329,7 +330,7 @@ def test_apply_does_not_repair_existing_project(project, missing, monkeypatch):
         if missing in (name, "both"):
             (root / name).rename(source.parent / name)
     before = set(root.iterdir())
-    monkeypatch.setattr(obj, "_prepare_directory", lambda *_: pytest.fail("不应准备项目结构"))
+    monkeypatch.setattr(obj, "_init_project_directory", lambda *_: pytest.fail("不应准备项目结构"))
     monkeypatch.setattr(obj, "_refresh", lambda: pytest.fail("不应巡检"))
     obj.config_apply(source)
     assert set(root.iterdir()) == before | {Path(obj.config_path)}
@@ -347,7 +348,7 @@ def test_apply_rejects_missing_registration_or_directory(project, presence, monk
     else:
         obj.state_manager.create_ioc(obj.name)
     before = obj.state_manager.read_ioc(obj.name)
-    monkeypatch.setattr(obj, "_prepare_directory", lambda *_: pytest.fail("不应初始化 Git"))
+    monkeypatch.setattr(obj, "_init_project_directory", lambda *_: pytest.fail("不应初始化 Git"))
     with pytest.raises(IocNotFoundError):
         obj.config_apply(source)
     assert obj.presence == presence

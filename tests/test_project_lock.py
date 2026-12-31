@@ -79,20 +79,28 @@ def test_lock_only_uses_names(tmp_path, monkeypatch):
         }
 
 
-def test_require_project_lock_checks_own_thread_and_lock_scope():
+def test_apply_staged_changes_checks_own_thread_and_lock_scope(tmp_path):
     obj = IOC("Alpha")
+    staged = tmp_path / "staged"
+    staged.mkdir()
     with IOC._project_lock("Beta"):
         with pytest.raises(RuntimeError, match="未持有 IOC 项目锁: Alpha"):
-            obj._require_project_lock()
+            obj._apply_staged_changes(staged)
         with IOC._project_lock("alpha"):
             with IOC._project_lock("Alpha"):
-                obj._require_project_lock()
-            obj._require_project_lock()
+                obj._apply_staged_changes(staged)
+                assert Path(obj.dir_path).is_dir()
+
+            staged.mkdir()
+            (staged / settings.CONFIG_FILE_NAME).write_text("new")
             with ThreadPoolExecutor(max_workers=1) as pool:
                 with pytest.raises(RuntimeError, match="未持有 IOC 项目锁: Alpha"):
-                    pool.submit(obj._require_project_lock).result(timeout=2)
+                    pool.submit(obj._apply_staged_changes, staged).result(timeout=2)
+            obj._apply_staged_changes(staged, config_only=True)
+            assert Path(obj.config_path).read_text() == "new"
         with pytest.raises(RuntimeError, match="未持有 IOC 项目锁: Alpha"):
-            obj._require_project_lock()
+            obj._apply_staged_changes(staged)
+        assert Path(obj.config_path).read_text() == "new"
 
 
 def test_waiter_does_not_use_old_lock_after_rename(monkeypatch):
@@ -282,17 +290,18 @@ def test_copy_locks_both_names_through_staging(monkeypatch):
     Path(src.src_path, "a.db").write_text("original")
     ctx = multiprocessing.get_context("fork")
     staged, resume = ctx.Event(), ctx.Event()
-    prepare = IOC._prepare_directory
+    init_directory = IOC._init_project_directory
 
-    def pause_copy(self, path, **kwargs):
-        if self.name == "Beta":
-            staged.set()
-            assert resume.wait(10)
-        return prepare(self, path, **kwargs)
+    def pause_copy(path):
+        staged.set()
+        assert resume.wait(10)
+        return init_directory(path)
 
-    monkeypatch.setattr(IOC, "_prepare_directory", pause_copy)
     worker = ctx.Process(target=IOC.copy, args=("Alpha", "Beta"))
-    worker.start()
+    # 仅让 fork 出的复制进程保留暂停逻辑。
+    with monkeypatch.context() as patch:
+        patch.setattr(IOC, "_init_project_directory", staticmethod(pause_copy))
+        worker.start()
     try:
         assert staged.wait(5)
         with pytest.raises(TimeoutError):
@@ -424,6 +433,31 @@ def test_refresh_rejects_case_conflict_when_restoring_registration():
         obj.refresh()
     assert obj.presence == "record_lost"
     assert IOC("alpha").presence == "dir_lost"
+
+
+def test_refresh_restores_registration_without_inventing_creation_time():
+    obj = IOC.create("Alpha")
+    assert obj.state_data.created_at is not None
+    obj.state_manager.delete_ioc(obj.name)
+
+    state = obj.refresh()
+    assert state.created_at is None
+    assert state.checked_at is not None
+    assert state.status_message and state.status_message != "尚未检查"
+    assert any(issue.code == IssueCode.RECORD_RESET for issue in state.issues)
+
+
+def test_refresh_preserves_registration_error(monkeypatch):
+    obj = IOC.create("Alpha")
+    obj.state_manager.delete_ioc(obj.name)
+    error = sqlite3.OperationalError("模拟补登记失败")
+    monkeypatch.setattr(obj.state_manager, "create_ioc", Mock(side_effect=error))
+
+    with pytest.raises(sqlite3.OperationalError) as exc:
+        obj.refresh()
+    assert exc.value is error
+    assert IOC.refresh_all()[obj.name] is error
+    assert obj.presence == "record_lost"
 
 
 def test_writes_reuse_presence_under_project_lock(monkeypatch):
@@ -607,6 +641,7 @@ def test_database_write_failure_keeps_new_unregistered_project(monkeypatch, meth
     monkeypatch.setattr(obj.state_manager, method, Mock(side_effect=error))
     with pytest.raises(IocPartialSuccessError, match="模拟写入失败") as exc:
         IOC.create(obj.name)
+    assert exc.value.__cause__ is error
     assert obj.dir_path in str(exc.value)
     assert obj.presence == "record_lost"
     assert (Path(obj.dir_path) / ".git").is_dir()
@@ -690,6 +725,32 @@ def deny_rollback(action, operation, *args):
     return sqlite3.SQLITE_OK
 
 
+@pytest.mark.parametrize("copy", [False, True])
+def test_installed_project_reports_partial_success_when_database_rollback_fails(monkeypatch, copy):
+    obj = IOC.create("Alpha")
+    target = Path(obj.dir_path)
+    (target / "original").write_text("keep")
+    if copy:
+        IOC.create("Beta")
+    manager = obj.state_manager
+    write_error = sqlite3.OperationalError("模拟记录失败")
+    monkeypatch.setattr(manager, "add_issues", Mock(side_effect=write_error))
+    manager._conn.set_authorizer(deny_rollback)
+
+    with pytest.raises(IocPartialSuccessError, match="数据库回滚失败") as exc:
+        if copy:
+            IOC.copy("Beta", obj.name, force=True)
+        else:
+            IOC.create(obj.name, force=True)
+
+    db_error = exc.value.__cause__
+    assert isinstance(db_error, DatabaseRollbackError)
+    assert db_error.original_error is write_error
+    assert isinstance(db_error.rollback_error, sqlite3.Error)
+    assert (target / "src" / ".gitkeep").is_file() and not (target / "original").exists()
+    assert (exc.value.backup_path / "original").read_text() == "keep"
+
+
 @pytest.mark.parametrize("db_rollback_fails", [False, True])
 def test_failed_rename_rollback_reports_both_paths(monkeypatch, db_rollback_fails):
     obj = IOC.create("Alpha")
@@ -768,15 +829,16 @@ def test_backup_rejects_symlink_without_moving_project(tmp_path):
 def test_install_backs_up_directory_present_at_replacement(monkeypatch, install_errno):
     obj = IOC("Alpha")
     target = Path(obj.dir_path)
-    prepare_directory = IOC._prepare_directory
+    init_directory = IOC._init_project_directory
     rename = Path.rename
 
-    def prepare(self, staged_path):
+    def prepare(staged_path):
         assert staged_path.parent == target.parent
         assert staged_path.name.startswith(".ioc-")
-        prepare_directory(self, staged_path)
+        repository = init_directory(staged_path)
         target.mkdir()
         (target / "original").write_text("keep")
+        return repository
 
     def install(path, dest):
         if dest == target and path.name.startswith(".ioc-"):
@@ -786,7 +848,7 @@ def test_install_backs_up_directory_present_at_replacement(monkeypatch, install_
                 raise OSError(install_errno, "模拟安装失败")
         return rename(path, dest)
 
-    monkeypatch.setattr(IOC, "_prepare_directory", prepare)
+    monkeypatch.setattr(IOC, "_init_project_directory", staticmethod(prepare))
     monkeypatch.setattr(Path, "rename", install)
     if install_errno is not None:
         monkeypatch.setattr(obj.state_manager, "transaction", lambda: pytest.fail("不应开启写事务"))

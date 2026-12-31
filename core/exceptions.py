@@ -6,10 +6,6 @@ class IocNotFoundError(IocError):
     """操作所需的 IOC 不存在。"""
 
 
-class IocInitError(IocError):
-    """无法初始化 IOC 项目登记。"""
-
-
 class IocExistsError(IocError):
     """目标项目已存在或名称冲突。"""
 
